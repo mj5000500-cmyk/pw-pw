@@ -60,7 +60,8 @@ bot = Client(
     "bot",
     api_id=API_ID,
     api_hash=API_HASH,
-    bot_token=BOT_TOKEN
+    bot_token=BOT_TOKEN,
+    workers=16
 )
 
 # Telegram Bot Command definitions
@@ -1668,7 +1669,7 @@ async def run_batch_items(
                         os.remove(ka)
                     except Exception:
                         pass
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.1)
             continue
 
         # 1. Drive
@@ -1801,7 +1802,7 @@ async def run_batch_items(
             if not db.is_paid(user_id):
                 db.increment_downloads(user_id, 1)
 
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.1)
         except FloodWait as e:
             await asyncio.sleep(e.value)
             continue

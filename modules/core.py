@@ -400,11 +400,27 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
             except Exception:
                 pass
 
+    global _N_M3U8DL_BROKEN
+    has_mpd = ".mpd" in url.lower() or (fallback_url and ".mpd" in fallback_url.lower())
+    if has_mpd:
+        try:
+            return await _try_python_mpd_with_fallback(
+                url, clean_name, keys=keys, quality=quality, fallback_url=fallback_url
+            )
+        except Exception as py_err:
+            if _N_M3U8DL_BROKEN:
+                raise
+            logger.warning(f"[MPD Primary] Python MPD failed ({py_err}), trying N_m3u8DL-RE fallback...")
+
+    if _N_M3U8DL_BROKEN:
+        raise Exception("N_m3u8DL-RE segfaulted previously and Python MPD fallback could not handle this stream.")
+
     cmd_args = [
         n_bin,
         url,
         "--auto-select",
         "--append-url-params",
+        "-mt",
         "--save-dir", ".",
         "--save-name", clean_name,
         "-M", "format=mp4",
@@ -412,8 +428,9 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
         "--no-log",
         "--thread-count", "16",
         "--download-retry-count", "5",
-        "--check-segments-count", "false",
     ]
+    if ".mpd" not in url.lower():
+        cmd_args.extend(["--check-segments-count", "false"])
 
     # Pass decryption keys if available
     if keys:
@@ -500,12 +517,17 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
             clean_lines.append(ln)
     err_detail = " | ".join(clean_lines[-3:]) if clean_lines else output_str.strip()[-300:]
 
+    if getattr(proc, "returncode", None) in (-11, 139):
+        _N_M3U8DL_BROKEN = True
+
     # Pure-Python DASH MPD + mp4decrypt + ffmpeg fallback (never segfaults with .NET code -11)
     if ".mpd" in url.lower() or (fallback_url and ".mpd" in fallback_url.lower()):
         logger.warning(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), trying pure-Python MPD fallback...")
         print(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), switching to Python MPD downloader...")
         try:
-            return await _download_mpd_python_fallback(url, clean_name, keys=keys, quality=quality)
+            return await _try_python_mpd_with_fallback(
+                url, clean_name, keys=keys, quality=quality, fallback_url=fallback_url
+            )
         except Exception as fb_err:
             if fallback_url and fallback_url != url:
                 logger.warning(f"[Fallback 2] Primary MPD URL failed ({fb_err}), trying direct fallback_url...")
@@ -647,28 +669,156 @@ async def _fetch_bytes(session: aiohttp.ClientSession, url: str, sem: asyncio.Se
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=45)) as resp:
                     if resp.status == 200:
-                        return await resp.read()
-                    last_err = f"HTTP {resp.status}"
+                        data = await resp.read()
+                        if not data:
+                            last_err = "Empty segment payload"
+                        elif resp.content_length and len(data) != resp.content_length:
+                            last_err = f"Truncated segment ({len(data)}/{resp.content_length})"
+                        else:
+                            return data
+                    else:
+                        last_err = f"HTTP {resp.status}"
             except Exception as e:
                 last_err = str(e)
             await asyncio.sleep(0.6 * (attempt + 1))
         raise Exception(f"Segment failed ({last_err}): {url[:80]}")
 
 
-async def _download_track_to_file(session: aiohttp.ClientSession, init_url: str, seg_urls: list, out_path: str, concurrency: int = 16):
+async def _download_track_to_file(
+    session: aiohttp.ClientSession, init_url: str, seg_urls: list, out_path: str, concurrency: int = 48
+):
+    """Download segments concurrently within a bounded memory window and stream in-order to disk."""
     sem = asyncio.Semaphore(concurrency)
     init_data = b""
     if init_url:
         init_data = await _fetch_bytes(session, init_url, sem)
 
-    tasks = [asyncio.create_task(_fetch_bytes(session, su, sem)) for su in seg_urls]
-    chunks = await asyncio.gather(*tasks)
+    total = len(seg_urls)
+    in_flight = asyncio.Semaphore(max(concurrency * 2, 64))
+    results: dict = {}
+    write_idx = 0
+    ready_event = asyncio.Event()
+    fetch_error = []
+    pending = []
 
-    with open(out_path, "wb") as f:
-        if init_data:
-            f.write(init_data)
-        for ch in chunks:
-            f.write(ch)
+    async def worker(idx: int, seg_url: str):
+        try:
+            results[idx] = await _fetch_bytes(session, seg_url, sem)
+        except BaseException as exc:
+            if not fetch_error:
+                fetch_error.append(exc)
+        finally:
+            ready_event.set()
+
+    async def producer():
+        try:
+            for idx, su in enumerate(seg_urls):
+                if fetch_error:
+                    break
+                await in_flight.acquire()
+                if fetch_error:
+                    in_flight.release()
+                    break
+                pending.append(asyncio.create_task(worker(idx, su)))
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in pending:
+                t.cancel()
+            raise
+        finally:
+            ready_event.set()
+
+    prod_task = asyncio.create_task(producer())
+    try:
+        with open(out_path, "wb") as f:
+            if init_data:
+                f.write(init_data)
+            while write_idx < total:
+                while write_idx in results:
+                    f.write(results.pop(write_idx))
+                    write_idx += 1
+                    in_flight.release()
+                if fetch_error:
+                    raise fetch_error[0]
+                if write_idx >= total:
+                    break
+                if prod_task.done() and write_idx not in results:
+                    exc = prod_task.exception() if not prod_task.cancelled() else None
+                    raise exc or Exception(f"MPD producer stopped early at segment {write_idx}/{total}")
+                ready_event.clear()
+                if write_idx not in results and not fetch_error and not prod_task.done():
+                    await ready_event.wait()
+        await prod_task
+    except BaseException:
+        if not prod_task.done():
+            prod_task.cancel()
+        for t in pending:
+            if not t.done():
+                t.cancel()
+        raise
+
+
+_N_M3U8DL_BROKEN = False
+
+
+async def _fetch_and_decrypt_track(
+    session,
+    rep,
+    mpd_base: str,
+    query_str: str,
+    total_dur: float,
+    tmp_dir: str,
+    prefix: str,
+    ext: str,
+    mp4dec: str,
+    keys: list,
+    concurrency: int,
+    required: bool = False,
+) -> str:
+    """Download an MPD track's segments concurrently and decrypt with mp4decrypt if keys exist."""
+    if not rep:
+        return ""
+    init_url, segs = _build_mpd_track_urls(rep[2], rep[3], mpd_base, query_str, total_dur)
+    if not segs:
+        if required:
+            raise Exception("No video segments parsed from MPD")
+        return ""
+    enc_path = os.path.join(tmp_dir, f"{prefix}_enc.{ext}")
+    await _download_track_to_file(session, init_url, segs, enc_path, concurrency=concurrency)
+    if keys and mp4dec:
+        dec_path = os.path.join(tmp_dir, f"{prefix}_dec.{ext}")
+        dec_cmd = [mp4dec]
+        for k in keys:
+            if k and ":" in str(k):
+                dec_cmd.extend(["--key", str(k).strip()])
+        dec_cmd.extend([enc_path, dec_path])
+        p_dec = await asyncio.create_subprocess_exec(
+            *dec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        d_out, _ = await p_dec.communicate()
+        if p_dec.returncode != 0 or not os.path.isfile(dec_path):
+            label = "video" if required else "audio"
+            raise Exception(f"mp4decrypt {label} failed: {d_out.decode(errors='ignore')[:200]}")
+        return dec_path
+    return enc_path
+
+
+async def _try_python_mpd_with_fallback(
+    url: str, clean_name: str, keys: list = None, quality: str = "720", fallback_url: str = None
+) -> str:
+    """Run pure-Python MPD downloader on primary URL, falling back to alternate MPD URL on error."""
+    if ".mpd" in (url or "").lower():
+        try:
+            return await _download_mpd_python_fallback(url, clean_name, keys=keys, quality=quality)
+        except Exception as primary_err:
+            if fallback_url and fallback_url != url and ".mpd" in fallback_url.lower():
+                logger.warning(f"[Python MPD] Primary failed ({primary_err}), retrying fallback URL...")
+                return await _download_mpd_python_fallback(fallback_url, clean_name, keys=keys, quality=quality)
+            raise
+    if fallback_url and ".mpd" in fallback_url.lower():
+        return await _download_mpd_python_fallback(fallback_url, clean_name, keys=keys, quality=quality)
+    raise Exception("No .mpd URL available for Python MPD downloader")
 
 
 async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = None, quality: str = "720") -> str:
@@ -676,7 +826,7 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
     parsed = urlparse(url)
     query_str = parsed.query
     mpd_base = url.split("?", 1)[0].rsplit("/", 1)[0] + "/"
-    seg_concurrency = 4 if "asmultiverse.site" in url.lower() else 16
+    seg_concurrency = 4 if "asmultiverse.site" in url.lower() else 48
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -685,7 +835,9 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
         headers["Referer"] = "https://web.classplusapp.com/"
         headers["Origin"] = "https://web.classplusapp.com"
 
-    async with aiohttp.ClientSession(headers=headers) as session:
+    connector = aiohttp.TCPConnector(limit=96, limit_per_host=64, ttl_dns_cache=300)
+    timeout = aiohttp.ClientTimeout(total=1800, sock_connect=20, sock_read=60)
+    async with aiohttp.ClientSession(headers=headers, connector=connector, timeout=timeout) as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             resp.raise_for_status()
             mpd_text = await resp.text()
@@ -753,51 +905,16 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
             if not ffm:
                 raise Exception("ffmpeg not found for muxing")
 
-            vid_dec = ""
-            aud_dec = ""
-
-            if sel_vid:
-                v_init, v_segs = _build_mpd_track_urls(sel_vid[2], sel_vid[3], mpd_base, query_str, total_dur)
-                if not v_segs:
-                    raise Exception("No video segments parsed from MPD")
-                v_enc = os.path.join(tmp_dir, "vid_enc.mp4")
-                await _download_track_to_file(session, v_init, v_segs, v_enc, concurrency=seg_concurrency)
-                if keys and mp4dec:
-                    vid_dec = os.path.join(tmp_dir, "vid_dec.mp4")
-                    dec_cmd = [mp4dec]
-                    for k in keys:
-                        if k and ":" in str(k):
-                            dec_cmd.extend(["--key", str(k).strip()])
-                    dec_cmd.extend([v_enc, vid_dec])
-                    p_dec = await asyncio.create_subprocess_exec(
-                        *dec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-                    )
-                    d_out, _ = await p_dec.communicate()
-                    if p_dec.returncode != 0 or not os.path.isfile(vid_dec):
-                        raise Exception(f"mp4decrypt video failed: {d_out.decode(errors='ignore')[:200]}")
-                else:
-                    vid_dec = v_enc
-
-            if sel_aud:
-                a_init, a_segs = _build_mpd_track_urls(sel_aud[2], sel_aud[3], mpd_base, query_str, total_dur)
-                if a_segs:
-                    a_enc = os.path.join(tmp_dir, "aud_enc.m4a")
-                    await _download_track_to_file(session, a_init, a_segs, a_enc, concurrency=seg_concurrency)
-                    if keys and mp4dec:
-                        aud_dec = os.path.join(tmp_dir, "aud_dec.m4a")
-                        dec_cmd = [mp4dec]
-                        for k in keys:
-                            if k and ":" in str(k):
-                                dec_cmd.extend(["--key", str(k).strip()])
-                        dec_cmd.extend([a_enc, aud_dec])
-                        p_dec = await asyncio.create_subprocess_exec(
-                            *dec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-                        )
-                        d_out, _ = await p_dec.communicate()
-                        if p_dec.returncode != 0 or not os.path.isfile(aud_dec):
-                            raise Exception(f"mp4decrypt audio failed: {d_out.decode(errors='ignore')[:200]}")
-                    else:
-                        aud_dec = a_enc
+            vid_dec, aud_dec = await asyncio.gather(
+                _fetch_and_decrypt_track(
+                    session, sel_vid, mpd_base, query_str, total_dur,
+                    tmp_dir, "vid", "mp4", mp4dec, keys, seg_concurrency, required=True
+                ),
+                _fetch_and_decrypt_track(
+                    session, sel_aud, mpd_base, query_str, total_dur,
+                    tmp_dir, "aud", "m4a", mp4dec, keys, seg_concurrency, required=False
+                ),
+            )
 
             out_mp4 = f"{clean_name}.mp4"
             mux_cmd = [ffm, "-y"]
@@ -813,6 +930,16 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
             m_out, _ = await p_mux.communicate()
             if p_mux.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 1000:
                 raise Exception(f"ffmpeg mux failed: {m_out.decode(errors='ignore')[-200:]}")
+            if total_dur >= 10:
+                actual_dur = duration(out_mp4)
+                if actual_dur > 0 and actual_dur < total_dur - max(5.0, total_dur * 0.03):
+                    try:
+                        os.remove(out_mp4)
+                    except Exception:
+                        pass
+                    raise Exception(
+                        f"Incomplete MPD merge detected ({actual_dur:.0f}s vs expected {total_dur:.0f}s)"
+                    )
             return out_mp4
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -839,9 +966,9 @@ async def download_video(url, cmd, name):
     global failed_counter
     is_yt = any(k in (url or "").lower() for k in ["youtube.com", "youtu.be", "youtube-nocookie"])
     if is_yt:
-        download_cmd = f'{cmd} -R 25 --fragment-retries 25 --concurrent-fragments 4'
+        download_cmd = f'{cmd} -R 25 --fragment-retries 25 --concurrent-fragments 16'
     else:
-        download_cmd = f'{cmd} -R 25 --fragment-retries 25 --external-downloader aria2c --downloader-args "aria2c: -x 16 -j 32"'
+        download_cmd = f'{cmd} -R 25 --fragment-retries 25 --external-downloader aria2c --downloader-args "aria2c: -x 16 -s 16 -j 32 -k 1M"'
     print(download_cmd)
     logging.info(download_cmd)
     
@@ -889,7 +1016,6 @@ async def download_video(url, cmd, name):
 async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name, target_chat_id=None):
     dest_chat = target_chat_id if target_chat_id else m.chat.id
     reply = await m.reply_text(f"Uploading » `{name}`")
-    await asyncio.sleep(1)
     try:
         await bot.send_document(chat_id=dest_chat, document=ka, caption=cc1, parse_mode=ParseMode.HTML)
     finally:
@@ -913,14 +1039,14 @@ async def send_vid(bot: Client, m: Message, cc, filename, thumb, name, prog, tar
     dur = int(duration(filename))
     width, height = get_video_resolution(filename)
 
-    # Frame capture: 5s if short, 60s if longer
-    ss_time = "00:00:05" if dur < 60 else "00:01:00"
-    subprocess.run(
-        f'ffmpeg -y -i "{filename}" -ss {ss_time} -vframes 1 "{filename}.jpg"',
-        shell=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+    # Fast keyframe-seek frame capture without blocking the event loop
+    ss_time = "00:00:01" if dur < 10 else ("00:00:05" if dur < 60 else "00:01:00")
+    thumb_proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-ss", ss_time, "-i", filename, "-vframes", "1", f"{filename}.jpg",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
+    await thumb_proc.wait()
 
     try:
         await prog.delete(True)

@@ -323,21 +323,21 @@ def resolve_pw_play_api(url: str, user_id: int = 0) -> Dict[str, Any]:
 
     data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
-    # Prefer the first 'url' field from response as requested, with directUrl/signedUrl as fallback
+    # Prefer fast direct CloudFront URL (directUrl/signedUrl), keeping proxy 'url' as fallback
     primary_url = (
-        payload.get("url")
-        or data_obj.get("url")
-        or payload.get("directUrl")
+        payload.get("directUrl")
         or payload.get("signedUrl")
         or data_obj.get("directUrl")
         or data_obj.get("signedUrl")
+        or payload.get("url")
+        or data_obj.get("url")
         or ""
     ).strip()
 
     fallback_url = (
-        payload.get("directUrl")
+        payload.get("url")
+        or data_obj.get("url")
         or payload.get("signedUrl")
-        or data_obj.get("directUrl")
         or data_obj.get("signedUrl")
         or ""
     ).strip()
