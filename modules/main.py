@@ -619,6 +619,7 @@ async def process_single_video(
     clean_url, manual_keys = helper.extract_keys_from_url_string(raw_url)
     resolved_url = clean_url
     cp_keys = list(manual_keys)
+    pw_fallback_url = ""
     media_type = "Direct Stream / Video"
 
     # Format Name & Captions
@@ -702,6 +703,7 @@ async def process_single_video(
         pw_res = await loop.run_in_executor(None, pw_manager.resolve_pw_play_api, original_pw_url, user_id)
         if pw_res.get("success"):
             resolved_url = pw_res["url"]
+            pw_fallback_url = pw_res.get("fallback_url", "")
             cp_keys.extend(pw_res.get("keys", []))
             media_type = "PhysicsWallah (Play API)"
         elif "pw.sarkarkiiresult.online" in original_pw_url.lower():
@@ -761,7 +763,7 @@ async def process_single_video(
 
     try:
         if use_n_m3u8dl:
-            res_file = await helper.download_drm_mpd(resolved_url, filename_base, keys=cp_keys, quality=raw_q)
+            res_file = await helper.download_drm_mpd(resolved_url, filename_base, keys=cp_keys, quality=raw_q, fallback_url=pw_fallback_url)
         else:
             res_file = await helper.download_video(resolved_url, cmd, filename_base)
 
@@ -1613,6 +1615,7 @@ async def run_batch_items(
         clean_url, manual_keys = helper.extract_keys_from_url_string(raw_link)
         url = clean_url
         cp_keys = list(manual_keys)
+        pw_fallback_url = ""
         media_type = "Stream / Video"
 
         clean_title = re.sub(r'[\\/*?:"<>|]', '', raw_title).strip().rstrip(". ")[:65]
@@ -1723,6 +1726,7 @@ async def run_batch_items(
             pw_res = await loop.run_in_executor(None, pw_manager.resolve_pw_play_api, original_pw_url, user_id)
             if pw_res.get("success"):
                 url = pw_res["url"]
+                pw_fallback_url = pw_res.get("fallback_url", "")
                 cp_keys.extend(pw_res.get("keys", []))
                 media_type = "PhysicsWallah (Play API)"
             elif "pw.sarkarkiiresult.online" in original_pw_url.lower():
@@ -1784,7 +1788,7 @@ async def run_batch_items(
 
         try:
             if use_n_m3u8dl:
-                res_file = await helper.download_drm_mpd(url, name, keys=cp_keys, quality=raw_q)
+                res_file = await helper.download_drm_mpd(url, name, keys=cp_keys, quality=raw_q, fallback_url=pw_fallback_url)
             else:
                 res_file = await helper.download_video(url, cmd, name)
 

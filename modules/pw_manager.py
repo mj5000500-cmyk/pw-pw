@@ -323,24 +323,37 @@ def resolve_pw_play_api(url: str, user_id: int = 0) -> Dict[str, Any]:
 
     data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
-    final_url = (
+    # Prefer the first 'url' field from response as requested, with directUrl/signedUrl as fallback
+    primary_url = (
+        payload.get("url")
+        or data_obj.get("url")
+        or payload.get("directUrl")
+        or payload.get("signedUrl")
+        or data_obj.get("directUrl")
+        or data_obj.get("signedUrl")
+        or ""
+    ).strip()
+
+    fallback_url = (
         payload.get("directUrl")
         or payload.get("signedUrl")
         or data_obj.get("directUrl")
         or data_obj.get("signedUrl")
-        or payload.get("url")
-        or data_obj.get("url")
         or ""
     ).strip()
 
-    if not final_url:
+    if not primary_url:
         return {"success": False, "error": "PW Play API returned empty stream URL"}
 
     # Normalize YouTube embed URLs returned by play.php so yt-dlp downloads cleanly
-    if "youtube.com/embed/" in final_url.lower():
-        yt_m = re.search(r'youtube\.com/embed/([a-zA-Z0-9_-]+)', final_url)
+    if "youtube.com/embed/" in primary_url.lower():
+        yt_m = re.search(r'youtube\.com/embed/([a-zA-Z0-9_-]+)', primary_url)
         if yt_m:
-            final_url = f"https://www.youtube.com/watch?v={yt_m.group(1)}"
+            primary_url = f"https://www.youtube.com/watch?v={yt_m.group(1)}"
+    if "youtube.com/embed/" in fallback_url.lower():
+        yt_m = re.search(r'youtube\.com/embed/([a-zA-Z0-9_-]+)', fallback_url)
+        if yt_m:
+            fallback_url = f"https://www.youtube.com/watch?v={yt_m.group(1)}"
 
     # Extract clearKeys -> ["kid:key", ...]
     keys: List[str] = []
@@ -352,7 +365,8 @@ def resolve_pw_play_api(url: str, user_id: int = 0) -> Dict[str, Any]:
 
     return {
         "success": True,
-        "url": final_url,
+        "url": primary_url,
+        "fallback_url": fallback_url if fallback_url != primary_url else "",
         "keys": keys,
         "batch_id": batch_id,
         "subject_id": subject_id,

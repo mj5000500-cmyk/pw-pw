@@ -12,7 +12,8 @@ import logging
 import requests
 import subprocess
 import concurrent.futures
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
+from xml.etree import ElementTree as ET
 
 try:
     import tgcrypto
@@ -381,10 +382,10 @@ def get_n_m3u8dl_bin() -> str:
         return "N_m3u8DL-RE.exe"
 
 
-async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str = "720"):
+async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str = "720", fallback_url: str = ""):
     """
     Downloads and decrypts MPD / M3U8 stream using N_m3u8DL-RE with FFmpeg merging.
-    Supports Widevine keys, resolution selection, and custom platform headers.
+    Automatically falls back to pure-Python MPD + mp4decrypt + ffmpeg (and fallback_url if given).
     """
     n_bin = get_n_m3u8dl_bin()
     url = url.strip().strip('"').strip("'")
@@ -498,7 +499,323 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
         if any(tag in ln for tag in ("ERROR", "WARN", "Exception", "403", "404", "failed")):
             clean_lines.append(ln)
     err_detail = " | ".join(clean_lines[-3:]) if clean_lines else output_str.strip()[-300:]
+
+    # Pure-Python DASH MPD + mp4decrypt + ffmpeg fallback (never segfaults with .NET code -11)
+    if ".mpd" in url.lower() or (fallback_url and ".mpd" in fallback_url.lower()):
+        logger.warning(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), trying pure-Python MPD fallback...")
+        print(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), switching to Python MPD downloader...")
+        try:
+            return await _download_mpd_python_fallback(url, clean_name, keys=keys, quality=quality)
+        except Exception as fb_err:
+            if fallback_url and fallback_url != url:
+                logger.warning(f"[Fallback 2] Primary MPD URL failed ({fb_err}), trying direct fallback_url...")
+                print(f"[Fallback 2] Retrying with direct CDN fallback_url...")
+                try:
+                    return await _download_mpd_python_fallback(fallback_url, clean_name, keys=keys, quality=quality)
+                except Exception as fb2_err:
+                    raise Exception(
+                        f"N_m3u8DL-RE failed (code {proc.returncode}: {err_detail}) & "
+                        f"Python fallbacks failed: {fb_err} | {fb2_err}"
+                    )
+            raise Exception(f"N_m3u8DL-RE failed (code {proc.returncode}: {err_detail}) & Python fallback failed: {fb_err}")
+
+    # Direct ffmpeg fallback for unencrypted HLS .m3u8
+    if ".m3u8" in url.lower() and not keys and ffm:
+        logger.warning(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), trying ffmpeg HLS fallback...")
+        out_hls = f"{clean_name}.mp4"
+        hls_cmd = [ffm, "-y", "-i", url, "-c", "copy", out_hls]
+        p_hls = await asyncio.create_subprocess_exec(
+            *hls_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        await p_hls.communicate()
+        if os.path.isfile(out_hls) and os.path.getsize(out_hls) > 1000:
+            return out_hls
+
     raise Exception(f"N_m3u8DL-RE failed (code {proc.returncode}): {err_detail}")
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_iso_duration(dur_str: str) -> float:
+    if not dur_str:
+        return 0.0
+    m = re.match(r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?$', dur_str.strip())
+    if not m:
+        return 0.0
+    h = float(m.group(1) or 0)
+    mins = float(m.group(2) or 0)
+    s = float(m.group(3) or 0)
+    return h * 3600 + mins * 60 + s
+
+
+def _append_query(seg_url: str, query_str: str) -> str:
+    if not query_str or "Signature=" in seg_url:
+        return seg_url
+    sep = "&" if "?" in seg_url else "?"
+    return f"{seg_url}{sep}{query_str}"
+
+
+def _build_mpd_track_urls(rep_elem, parent_base_urls: list, mpd_base: str, query_str: str, total_dur: float):
+    """Builds (init_url, [segment_urls]) for a DASH MPD Representation."""
+    base_url = mpd_base
+    for b in parent_base_urls:
+        if b:
+            base_url = urljoin(base_url, b)
+    for child in rep_elem:
+        if _strip_ns(child.tag) == "BaseURL" and child.text:
+            base_url = urljoin(base_url, child.text.strip())
+
+    # Look for SegmentTemplate or SegmentList inside Representation (or passed via parent)
+    seg_tmpl = None
+    seg_list = None
+    for child in rep_elem:
+        tname = _strip_ns(child.tag)
+        if tname == "SegmentTemplate":
+            seg_tmpl = child
+        elif tname == "SegmentList":
+            seg_list = child
+
+    rep_id = rep_elem.get("id", "0")
+    bw = rep_elem.get("bandwidth", "0")
+
+    def sub_vars(tmpl: str, num: int = 0, tm: int = 0) -> str:
+        res = tmpl.replace("$RepresentationID$", rep_id).replace("$Bandwidth$", bw)
+        res = res.replace("$Number$", str(num)).replace("$Time$", str(tm))
+        # Handle formatted $Number%0Nd$ if present
+        res = re.sub(r'\$Number%0(\d+)d\$', lambda m: str(num).zfill(int(m.group(1))), res)
+        return res
+
+    if seg_tmpl is not None:
+        init_tmpl = seg_tmpl.get("initialization", "")
+        media_tmpl = seg_tmpl.get("media", "")
+        start_num = int(seg_tmpl.get("startNumber", "1") or "1")
+        timescale = float(seg_tmpl.get("timescale", "1") or "1")
+        seg_dur = float(seg_tmpl.get("duration", "0") or "0")
+
+        init_url = _append_query(urljoin(base_url, sub_vars(init_tmpl)), query_str) if init_tmpl else ""
+        seg_urls = []
+
+        timeline = None
+        for child in seg_tmpl:
+            if _strip_ns(child.tag) == "SegmentTimeline":
+                timeline = child
+                break
+
+        if timeline is not None:
+            curr_num = start_num
+            curr_time = 0
+            for s_elem in timeline:
+                if _strip_ns(s_elem.tag) != "S":
+                    continue
+                if s_elem.get("t") is not None:
+                    curr_time = int(s_elem.get("t"))
+                d = int(s_elem.get("d") or 0)
+                r = int(s_elem.get("r") or 0)
+                if r < 0 and total_dur > 0 and d > 0:
+                    r = max(0, int((total_dur * timescale) // d) - 1)
+                for _ in range(r + 1):
+                    seg_urls.append(_append_query(urljoin(base_url, sub_vars(media_tmpl, curr_num, curr_time)), query_str))
+                    curr_num += 1
+                    curr_time += d
+        elif seg_dur > 0 and total_dur > 0:
+            count = int((total_dur * timescale + seg_dur - 1) // seg_dur)
+            for idx in range(count):
+                seg_urls.append(_append_query(urljoin(base_url, sub_vars(media_tmpl, start_num + idx, int(idx * seg_dur))), query_str))
+
+        return init_url, seg_urls
+
+    if seg_list is not None:
+        init_url = ""
+        seg_urls = []
+        for child in seg_list:
+            tname = _strip_ns(child.tag)
+            if tname == "Initialization" and child.get("sourceURL"):
+                init_url = _append_query(urljoin(base_url, child.get("sourceURL")), query_str)
+            elif tname == "SegmentURL" and child.get("media"):
+                seg_urls.append(_append_query(urljoin(base_url, child.get("media")), query_str))
+        return init_url, seg_urls
+
+    return "", []
+
+
+async def _fetch_bytes(session: aiohttp.ClientSession, url: str, sem: asyncio.Semaphore, retries: int = 4) -> bytes:
+    async with sem:
+        last_err = None
+        for attempt in range(retries):
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+                    last_err = f"HTTP {resp.status}"
+            except Exception as e:
+                last_err = str(e)
+            await asyncio.sleep(0.6 * (attempt + 1))
+        raise Exception(f"Segment failed ({last_err}): {url[:80]}")
+
+
+async def _download_track_to_file(session: aiohttp.ClientSession, init_url: str, seg_urls: list, out_path: str, concurrency: int = 16):
+    sem = asyncio.Semaphore(concurrency)
+    init_data = b""
+    if init_url:
+        init_data = await _fetch_bytes(session, init_url, sem)
+
+    tasks = [asyncio.create_task(_fetch_bytes(session, su, sem)) for su in seg_urls]
+    chunks = await asyncio.gather(*tasks)
+
+    with open(out_path, "wb") as f:
+        if init_data:
+            f.write(init_data)
+        for ch in chunks:
+            f.write(ch)
+
+
+async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = None, quality: str = "720") -> str:
+    """Pure-Python DASH MPD downloader + Bento4 mp4decrypt + ffmpeg muxer."""
+    parsed = urlparse(url)
+    query_str = parsed.query
+    mpd_base = url.split("?", 1)[0].rsplit("/", 1)[0] + "/"
+    seg_concurrency = 4 if "asmultiverse.site" in url.lower() else 16
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    if any(x in url.lower() for x in ["classplus", "media-cdn", "testbook"]):
+        headers["Referer"] = "https://web.classplusapp.com/"
+        headers["Origin"] = "https://web.classplusapp.com"
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            resp.raise_for_status()
+            mpd_text = await resp.text()
+
+        root = ET.fromstring(mpd_text)
+        total_dur = _parse_iso_duration(root.get("mediaPresentationDuration", ""))
+
+        root_bases = [c.text.strip() for c in root if _strip_ns(c.tag) == "BaseURL" and c.text]
+        video_reps = []
+        audio_reps = []
+
+        for period in root:
+            if _strip_ns(period.tag) != "Period":
+                continue
+            period_bases = root_bases + [c.text.strip() for c in period if _strip_ns(c.tag) == "BaseURL" and c.text]
+            for aset in period:
+                if _strip_ns(aset.tag) != "AdaptationSet":
+                    continue
+                aset_bases = period_bases + [c.text.strip() for c in aset if _strip_ns(c.tag) == "BaseURL" and c.text]
+                ctype = (aset.get("contentType") or aset.get("mimeType") or "").lower()
+                aset_tmpl = None
+                for c in aset:
+                    if _strip_ns(c.tag) == "SegmentTemplate":
+                        aset_tmpl = c
+                        break
+
+                for rep in aset:
+                    if _strip_ns(rep.tag) != "Representation":
+                        continue
+                    # Inherit AdaptationSet-level SegmentTemplate if Representation doesn't have one
+                    has_own_seg = any(_strip_ns(c.tag) in ("SegmentTemplate", "SegmentList") for c in rep)
+                    if not has_own_seg and aset_tmpl is not None:
+                        rep.append(aset_tmpl)
+
+                    rep_mime = (rep.get("mimeType") or ctype).lower()
+                    bw = int(rep.get("bandwidth") or 0)
+                    h = int(rep.get("height") or 0)
+                    item = (h, bw, rep, aset_bases)
+                    if "audio" in rep_mime:
+                        audio_reps.append(item)
+                    elif "video" in rep_mime or h > 0:
+                        video_reps.append(item)
+
+        if not video_reps and not audio_reps:
+            raise Exception("No video/audio representations found in MPD")
+
+        # Select video representation matching quality
+        sel_vid = None
+        if video_reps:
+            digits = re.findall(r'\d+', str(quality or ""))
+            target_h = int(digits[0]) if digits and str(quality).lower() not in ("best", "un") else 9999
+            under = [v for v in video_reps if v[0] <= target_h]
+            if under:
+                sel_vid = max(under, key=lambda x: (x[0], x[1]))
+            else:
+                sel_vid = min(video_reps, key=lambda x: (x[0], -x[1]))
+
+        sel_aud = max(audio_reps, key=lambda x: x[1]) if audio_reps else None
+
+        tmp_dir = f"tmp_mpd_{abs(hash(clean_name)) % 1000000}"
+        os.makedirs(tmp_dir, exist_ok=True)
+        try:
+            mp4dec = get_mp4decrypt_bin()
+            ffm = shutil.which("ffmpeg") or ("ffmpeg.exe" if os.path.isfile("ffmpeg.exe") else None)
+            if not ffm:
+                raise Exception("ffmpeg not found for muxing")
+
+            vid_dec = ""
+            aud_dec = ""
+
+            if sel_vid:
+                v_init, v_segs = _build_mpd_track_urls(sel_vid[2], sel_vid[3], mpd_base, query_str, total_dur)
+                if not v_segs:
+                    raise Exception("No video segments parsed from MPD")
+                v_enc = os.path.join(tmp_dir, "vid_enc.mp4")
+                await _download_track_to_file(session, v_init, v_segs, v_enc, concurrency=seg_concurrency)
+                if keys and mp4dec:
+                    vid_dec = os.path.join(tmp_dir, "vid_dec.mp4")
+                    dec_cmd = [mp4dec]
+                    for k in keys:
+                        if k and ":" in str(k):
+                            dec_cmd.extend(["--key", str(k).strip()])
+                    dec_cmd.extend([v_enc, vid_dec])
+                    p_dec = await asyncio.create_subprocess_exec(
+                        *dec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+                    )
+                    d_out, _ = await p_dec.communicate()
+                    if p_dec.returncode != 0 or not os.path.isfile(vid_dec):
+                        raise Exception(f"mp4decrypt video failed: {d_out.decode(errors='ignore')[:200]}")
+                else:
+                    vid_dec = v_enc
+
+            if sel_aud:
+                a_init, a_segs = _build_mpd_track_urls(sel_aud[2], sel_aud[3], mpd_base, query_str, total_dur)
+                if a_segs:
+                    a_enc = os.path.join(tmp_dir, "aud_enc.m4a")
+                    await _download_track_to_file(session, a_init, a_segs, a_enc, concurrency=seg_concurrency)
+                    if keys and mp4dec:
+                        aud_dec = os.path.join(tmp_dir, "aud_dec.m4a")
+                        dec_cmd = [mp4dec]
+                        for k in keys:
+                            if k and ":" in str(k):
+                                dec_cmd.extend(["--key", str(k).strip()])
+                        dec_cmd.extend([a_enc, aud_dec])
+                        p_dec = await asyncio.create_subprocess_exec(
+                            *dec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+                        )
+                        d_out, _ = await p_dec.communicate()
+                        if p_dec.returncode != 0 or not os.path.isfile(aud_dec):
+                            raise Exception(f"mp4decrypt audio failed: {d_out.decode(errors='ignore')[:200]}")
+                    else:
+                        aud_dec = a_enc
+
+            out_mp4 = f"{clean_name}.mp4"
+            mux_cmd = [ffm, "-y"]
+            if vid_dec:
+                mux_cmd.extend(["-i", vid_dec])
+            if aud_dec:
+                mux_cmd.extend(["-i", aud_dec])
+            mux_cmd.extend(["-c", "copy", out_mp4])
+
+            p_mux = await asyncio.create_subprocess_exec(
+                *mux_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            )
+            m_out, _ = await p_mux.communicate()
+            if p_mux.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 1000:
+                raise Exception(f"ffmpeg mux failed: {m_out.decode(errors='ignore')[-200:]}")
+            return out_mp4
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 async def _run_shell_async(cmd_str: str) -> tuple[int, str]:
