@@ -238,7 +238,7 @@ def time_name():
 
 
 def get_mp4decrypt_bin() -> str | None:
-    """Finds Bento4 mp4decrypt binary on Linux/Windows/Docker."""
+    """Finds Bento4 mp4decrypt binary on Linux/Windows/Docker, or auto-downloads if missing."""
     candidates = [
         "/usr/local/bin/mp4decrypt",
         "/usr/bin/mp4decrypt",
@@ -247,6 +247,7 @@ def get_mp4decrypt_bin() -> str | None:
         os.path.join(os.getcwd(), "mp4decrypt"),
         os.path.join(os.getcwd(), "mp4decrypt.exe"),
         os.path.join(os.path.dirname(__file__), "..", "bin", "mp4decrypt"),
+        os.path.join(os.path.dirname(__file__), "..", "bin", "mp4decrypt.exe"),
         os.path.join(os.path.dirname(__file__), "..", "mp4decrypt"),
         os.path.join(os.path.dirname(__file__), "..", "mp4decrypt.exe"),
     ]
@@ -259,7 +260,48 @@ def get_mp4decrypt_bin() -> str | None:
                     pass
             return os.path.abspath(c)
     w = shutil.which("mp4decrypt") or shutil.which("mp4decrypt.exe")
-    return w
+    if w:
+        return w
+
+    # Fallback: Auto-download Bento4 mp4decrypt if missing
+    bin_dir = os.path.join(os.path.dirname(__file__), "..", "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    if os.name == 'nt':
+        target = os.path.join(bin_dir, "mp4decrypt.exe")
+        zip_url = "https://www.bok.net/Bento4/binaries/Bento4-SDK-1-6-0-641.x86_64-microsoft-win32.zip"
+        inner_name = "Bento4-SDK-1-6-0-641.x86_64-microsoft-win32/bin/mp4decrypt.exe"
+    else:
+        target = os.path.join(bin_dir, "mp4decrypt")
+        zip_url = "https://www.bok.net/Bento4/binaries/Bento4-SDK-1-6-0-641.x86_64-unknown-linux.zip"
+        inner_name = "Bento4-SDK-1-6-0-641.x86_64-unknown-linux/bin/mp4decrypt"
+
+    if not os.path.isfile(target):
+        try:
+            import zipfile
+            print("[Auto-Installer] mp4decrypt not found. Downloading Bento4 binary...")
+            tmp_zip = os.path.join(bin_dir, "bento4_tmp.zip")
+            resp = requests.get(
+                zip_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            with open(tmp_zip, "wb") as f:
+                f.write(resp.content)
+            with zipfile.ZipFile(tmp_zip, 'r') as zf:
+                with zf.open(inner_name) as src, open(target, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+            if os.name != 'nt':
+                os.chmod(target, 0o755)
+            print(f"[Auto-Installer] Successfully installed mp4decrypt at {target}")
+        except Exception as e:
+            print(f"[Auto-Installer] Failed to download mp4decrypt: {e}")
+
+    if os.path.isfile(target):
+        return os.path.abspath(target)
+    return None
 
 
 def get_n_m3u8dl_bin() -> str:
@@ -411,11 +453,24 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
     if ffm:
         cmd_args.extend(["--ffmpeg-binary-path", os.path.abspath(ffm)])
 
+    # Ensure mp4decrypt, ffmpeg, and N_m3u8DL-RE directories are on PATH
+    # (N_m3u8DL-RE checks PATH even when --decryption-binary-path is given)
+    proc_env = os.environ.copy()
+    extra_dirs = []
+    for bin_path in (mp4dec, ffm, n_bin):
+        if bin_path and os.path.dirname(os.path.abspath(bin_path)):
+            d = os.path.dirname(os.path.abspath(bin_path))
+            if d not in extra_dirs:
+                extra_dirs.append(d)
+    if extra_dirs:
+        proc_env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + proc_env.get("PATH", "")
+
     print(f"[N_m3u8DL-RE Download] Executing: {' '.join(cmd_args)}")
     logging.info(f"[N_m3u8DL-RE Download] Executing: {' '.join(cmd_args)}")
 
     proc = await asyncio.create_subprocess_exec(
         *cmd_args,
+        env=proc_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT
     )
