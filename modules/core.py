@@ -342,7 +342,7 @@ def get_n_m3u8dl_bin() -> str:
                 import urllib.request
                 import tarfile
                 print("[Auto-Installer] N_m3u8DL-RE not found on Linux. Downloading Linux x64 binary...")
-                url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz"
+                url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz"
                 tmp_tar = os.path.join(bin_dir, "n_m3u8.tar.gz")
                 urllib.request.urlretrieve(url, tmp_tar)
                 with tarfile.open(tmp_tar, "r:gz") as tar:
@@ -366,7 +366,7 @@ def get_n_m3u8dl_bin() -> str:
                 import urllib.request
                 import zipfile
                 print("[Auto-Installer] N_m3u8DL-RE.exe not found on Windows. Downloading Win x64 binary...")
-                url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_win-x64_20260629.zip"
+                url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_win-x64_20251029.zip"
                 tmp_zip = os.path.join(bin_dir, "n_m3u8.zip")
                 urllib.request.urlretrieve(url, tmp_zip)
                 with zipfile.ZipFile(tmp_zip, 'r') as zip_ref:
@@ -464,6 +464,7 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
                 extra_dirs.append(d)
     if extra_dirs:
         proc_env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + proc_env.get("PATH", "")
+    proc_env.setdefault("DOTNET_EnableWriteXorExecute", "0")
 
     print(f"[N_m3u8DL-RE Download] Executing: {' '.join(cmd_args)}")
     logging.info(f"[N_m3u8DL-RE Download] Executing: {' '.join(cmd_args)}")
