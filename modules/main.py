@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import html
 import json
 import time
 import asyncio
@@ -1256,10 +1257,10 @@ async def notify_failure(
     fail_text = (
         f"⚠️ <b>[ DOWNLOAD FAILED ALERT ]</b> ⚠️\n\n"
         f"🔢 <b>Index No :</b> <code>{str(index).zfill(3)}</code>\n"
-        f"📝 <b>Title :</b> <code>{title}</code>\n"
-        f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
-        f"❌ <b>Reason :</b> <code>{str(reason)[:200]}</code>\n\n"
-        f"🔗 <b>Failed URL :</b>\n<code>{url}</code>"
+        f"📝 <b>Title :</b> <code>{html.escape(str(title))}</code>\n"
+        f"📚 <b>Batch :</b> <code>{html.escape(str(batch_name))}</code>\n"
+        f"❌ <b>Reason :</b> <code>{html.escape(str(reason)[:250])}</code>\n\n"
+        f"🔗 <b>Failed URL :</b>\n<code>{html.escape(str(url))}</code>"
     )
 
     # 1. Send to user's private bot chat

@@ -1,3 +1,6 @@
+import html
+
+
 class Ashu(object):
   
     # User-facing welcome text (Only user commands)
@@ -137,17 +140,17 @@ Eg » `https://graph.org/file/698599feb76711fa080f6.jpg`
 
     @staticmethod
     def format_video_caption(index: str, title: str, batch: str = "", extra: str = "", media_type: str = "") -> str:
-        clean_title = (title or "Video Lecture").strip()
+        clean_title = html.escape((title or "Video Lecture").strip())
         caption_lines = [
             f"🎬 <b>Title :</b> <code>{clean_title}</code>",
-            f"🔢 <b>Index :</b> <code>{index}</code>"
+            f"🔢 <b>Index :</b> <code>{html.escape(str(index))}</code>"
         ]
         if batch and batch.lower() != "default":
-            caption_lines.append(f"📚 <b>Batch :</b> <code>{batch}</code>")
+            caption_lines.append(f"📚 <b>Batch :</b> <code>{html.escape(batch)}</code>")
         if media_type:
-            caption_lines.append(f"⚡ <b>Type :</b> <code>{media_type}</code>")
+            caption_lines.append(f"⚡ <b>Type :</b> <code>{html.escape(media_type)}</code>")
         if extra and extra.lower() != "default" and extra != "Robin":
-            caption_lines.append(f"💬 <b>Note :</b> {extra}")
+            caption_lines.append(f"💬 <b>Note :</b> {html.escape(extra)}")
 
         body = "\n".join(f"├ {line}" for line in caption_lines)
         return (
@@ -158,15 +161,15 @@ Eg » `https://graph.org/file/698599feb76711fa080f6.jpg`
 
     @staticmethod
     def format_doc_caption(index: str, title: str, batch: str = "", extra: str = "") -> str:
-        clean_title = (title or "Study Material").strip()
+        clean_title = html.escape((title or "Study Material").strip())
         caption_lines = [
             f"📄 <b>Title :</b> <code>{clean_title}</code>",
-            f"🔢 <b>Index :</b> <code>{index}</code>"
+            f"🔢 <b>Index :</b> <code>{html.escape(str(index))}</code>"
         ]
         if batch and batch.lower() != "default":
-            caption_lines.append(f"📚 <b>Batch :</b> <code>{batch}</code>")
+            caption_lines.append(f"📚 <b>Batch :</b> <code>{html.escape(batch)}</code>")
         if extra and extra.lower() != "default" and extra != "Robin":
-            caption_lines.append(f"💬 <b>Note :</b> {extra}")
+            caption_lines.append(f"💬 <b>Note :</b> {html.escape(extra)}")
 
         body = "\n".join(f"├ {line}" for line in caption_lines)
         return (

@@ -361,10 +361,12 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
         n_bin,
         url,
         "--auto-select",
+        "--append-url-params",
         "--save-dir", ".",
         "--save-name", clean_name,
         "-M", "format=mp4",
         "--del-after-done",
+        "--no-log",
         "--thread-count", "16",
         "--download-retry-count", "5",
         "--check-segments-count", "false",
@@ -387,7 +389,7 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
         digits = re.findall(r'\d+', str(quality))
         if digits:
             q_val = digits[0]
-            cmd_args.extend(["-sv", f'res="{q_val}*|.*":for=best', "-sa", "for=best"])
+            cmd_args.extend(["-sv", f'res=".*{q_val}.*|.*":for=best', "-sa", "for=best"])
         else:
             cmd_args.extend(["-sv", "for=best", "-sa", "for=best"])
     else:
@@ -432,7 +434,29 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
         if os.path.isfile(m) and os.path.getsize(m) > 1000 and not m.endswith(".jpg"):
             return m
 
-    raise Exception(f"N_m3u8DL-RE download failed or output file not found.\n{output_str[-400:]}")
+    clean_lines = []
+    for raw_ln in re.split(r'[\r\n]+', output_str):
+        ln = re.sub(r'\x1b\[[0-9;]*m', '', raw_ln).strip()
+        if not ln:
+            continue
+        if any(tag in ln for tag in ("ERROR", "WARN", "Exception", "403", "404", "failed")):
+            clean_lines.append(ln)
+    err_detail = " | ".join(clean_lines[-3:]) if clean_lines else output_str.strip()[-300:]
+    raise Exception(f"N_m3u8DL-RE failed (code {proc.returncode}): {err_detail}")
+
+
+async def _run_shell_async(cmd_str: str) -> tuple[int, str]:
+    """Runs a shell command asynchronously so Pyrogram's event loop is never blocked."""
+    proc = await asyncio.create_subprocess_shell(
+        cmd_str,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT
+    )
+    stdout, _ = await proc.communicate()
+    out = stdout.decode(errors="ignore") if stdout else ""
+    if out:
+        print(out[-1000:])
+    return proc.returncode or 0, out
 
 
 failed_counter = 0
@@ -448,14 +472,20 @@ async def download_video(url, cmd, name):
     print(download_cmd)
     logging.info(download_cmd)
     
-    # Run command; if it fails, fall back to simple yt-dlp
-    k = subprocess.run(download_cmd, shell=True)
-    if k.returncode != 0:
+    # Run command asynchronously; if it fails, fall back to simple yt-dlp
+    rc, out = await _run_shell_async(download_cmd)
+    if rc != 0:
         fallback_cmd = f'{cmd} -R 25 --fragment-retries 25'
         print(f"[Fallback yt-dlp]: {fallback_cmd}")
-        k = subprocess.run(fallback_cmd, shell=True)
+        rc, out = await _run_shell_async(fallback_cmd)
 
-    if "visionias" in cmd and k.returncode != 0 and failed_counter <= 10:
+    # Extra fallback for YouTube if saved cookies fail on cloud/Colab IP
+    if is_yt and rc != 0 and "--cookies" in cmd:
+        no_cookie_cmd = re.sub(r'--cookies\s+"[^"]*"\s*', '', cmd) + ' -R 25 --fragment-retries 25'
+        print(f"[YouTube Fallback without cookies]: {no_cookie_cmd}")
+        rc, out = await _run_shell_async(no_cookie_cmd)
+
+    if "visionias" in cmd and rc != 0 and failed_counter <= 10:
         failed_counter += 1
         await asyncio.sleep(5)
         await download_video(url, cmd, name)
@@ -473,12 +503,14 @@ async def download_video(url, cmd, name):
         if os.path.isfile(cand) and os.path.getsize(cand) > 1000:
             return cand
 
-    matches = glob.glob(f"{name_no_ext}*")
+    escaped_no_ext = glob.escape(name_no_ext)
+    matches = glob.glob(f"{escaped_no_ext}*")
     for m in matches:
         if os.path.isfile(m) and os.path.getsize(m) > 1000 and not m.endswith(".jpg"):
             return m
 
-    raise Exception(f"Video download failed or output file not found for: {name}")
+    err_tail = out.strip()[-250:] if out else "No output"
+    raise Exception(f"Video download failed for {name}: {err_tail}")
 
 
 async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name, target_chat_id=None):
