@@ -4,6 +4,7 @@ import sys
 import html
 import json
 import time
+import uuid
 import asyncio
 
 try:
@@ -198,11 +199,300 @@ async def help_handler(bot: Client, m: Message):
         await m.reply_text(Ashu.USER_HELP_TEXT)
 
 
+PW_JSON_SESSIONS = {}
+_PW_SUBJECTS_PER_PAGE = 40
+
+
+def _short_btn_label(text: str, max_len: int = 18) -> str:
+    clean = re.sub(r'\s+', ' ', str(text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+def _create_pw_json_session(user_id: int, orig_msg: Message, data: dict, idx_info: dict, parsed_all: dict, subjects: list) -> str:
+    """Stores analyzed PW JSON state briefly for interactive button navigation."""
+    while len(PW_JSON_SESSIONS) >= 20:
+        oldest_key = next(iter(PW_JSON_SESSIONS))
+        PW_JSON_SESSIONS.pop(oldest_key, None)
+    tok = uuid.uuid4().hex[:8]
+    PW_JSON_SESSIONS[tok] = {
+        "user_id": user_id,
+        "orig_msg": orig_msg,
+        "data": data,
+        "batch_name": parsed_all.get("batch_name") or "PW_Batch",
+        "batch_id": parsed_all.get("batch_id") or "",
+        "token": parsed_all.get("token") or "",
+        "stats": parsed_all.get("stats", {}),
+        "idx_info": idx_info,
+        "subjects": subjects,
+        "started": False,
+    }
+    return tok
+
+
+def _build_pw_json_dashboard(tok: str, sess: dict, subject_idx: int = None, page: int = 0):
+    """Builds interactive Telegram message text & InlineKeyboardMarkup for batch or single subject."""
+    batch_name = html.escape(str(sess.get("batch_name") or "PW_Batch"))
+    batch_id = html.escape(str(sess.get("batch_id") or ""))
+    stats = sess.get("stats", {})
+    idx_info = sess.get("idx_info", {})
+    subjects = sess.get("subjects", [])
+
+    if subject_idx is not None:
+        sub = next((s for s in subjects if s["index"] == subject_idx), None)
+        if sub is not None:
+            sub_name = html.escape(str(sub["name"]))
+            text = (
+                f"📘 <b>Subject Selected :</b> <code>{sub_name}</code>\n"
+                f"📚 <b>Batch :</b> <code>{batch_name}</code>\n\n"
+                f"🎬 <b>Lectures (Videos) :</b> <code>{sub['videos']}</code>\n"
+                f"📄 <b>Notes PDF :</b> <code>{sub['notes']}</code>\n"
+                f"📝 <b>DPP PDF :</b> <code>{sub['dpp']}</code>\n"
+                f"📦 <b>Total Items :</b> <code>{sub['total']}</code>\n\n"
+                f"👇 <b>Choose what to download from this Subject:</b>"
+            )
+            rows = [
+                [
+                    InlineKeyboardButton(f"📦 Subject All ({sub['total']})", callback_data=f"pwj:{tok}:d:{subject_idx}:all"),
+                    InlineKeyboardButton(f"🎬 Videos ({sub['videos']})", callback_data=f"pwj:{tok}:d:{subject_idx}:videos"),
+                ],
+                [
+                    InlineKeyboardButton(f"📄 Notes PDF ({sub['notes']})", callback_data=f"pwj:{tok}:d:{subject_idx}:notes"),
+                    InlineKeyboardButton(f"📝 DPP ({sub['dpp']})", callback_data=f"pwj:{tok}:d:{subject_idx}:dpp"),
+                ],
+            ]
+            if sub["pdfs"] > 0:
+                rows.append([
+                    InlineKeyboardButton(f"📚 All PDF + DPP ({sub['pdfs']})", callback_data=f"pwj:{tok}:d:{subject_idx}:pdfs"),
+                ])
+            rows.append([
+                InlineKeyboardButton("⬅️ All Subjects", callback_data=f"pwj:{tok}:home:{page}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"pwj:{tok}:cancel"),
+            ])
+            return text, InlineKeyboardMarkup(rows)
+
+    # Full Batch Overview + Subject Grid
+    total_subjects = len(subjects)
+    total_pages = max(1, (total_subjects + _PW_SUBJECTS_PER_PAGE - 1) // _PW_SUBJECTS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start_i = page * _PW_SUBJECTS_PER_PAGE
+    end_i = min(start_i + _PW_SUBJECTS_PER_PAGE, total_subjects)
+    page_subjects = subjects[start_i:end_i]
+
+    text = (
+        f"📦 <b>PW Batch JSON Loaded &amp; Credentials Saved!</b>\n\n"
+        f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
+        f"🆔 <b>Batch ID :</b> <code>{batch_id}</code>\n"
+        f"🎬 <b>Lectures (Videos) :</b> <code>{stats.get('videos', 0)}</code>\n"
+        f"📄 <b>Notes PDF :</b> <code>{stats.get('notes', 0)}</code>\n"
+        f"📝 <b>DPP PDF :</b> <code>{stats.get('dpp', 0)}</code>\n"
+        f"📖 <b>Subjects Found :</b> <code>{total_subjects}</code>\n"
+        f"🔐 <b>Indexed Credentials :</b> <code>{idx_info.get('total_indexed', 0)} videos</code>\n\n"
+        f"👇 <b>Download Full Batch (All / Videos / PDF / DPP) OR select a Subject below:</b>"
+    )
+
+    rows = [
+        [
+            InlineKeyboardButton(f"📦 All ({stats.get('total', 0)})", callback_data=f"pwj:{tok}:d:-1:all"),
+            InlineKeyboardButton(f"🎬 Videos ({stats.get('videos', 0)})", callback_data=f"pwj:{tok}:d:-1:videos"),
+        ],
+        [
+            InlineKeyboardButton(f"📄 Notes PDF ({stats.get('notes', 0)})", callback_data=f"pwj:{tok}:d:-1:notes"),
+            InlineKeyboardButton(f"📝 DPP ({stats.get('dpp', 0)})", callback_data=f"pwj:{tok}:d:-1:dpp"),
+        ],
+        [
+            InlineKeyboardButton(f"📚 PDF + DPP ({stats.get('pdfs', 0)})", callback_data=f"pwj:{tok}:d:-1:pdfs"),
+            InlineKeyboardButton("💾 Save Creds Only", callback_data=f"pwj:{tok}:save"),
+        ],
+    ]
+
+    for i in range(0, len(page_subjects), 2):
+        row = []
+        for s in page_subjects[i : i + 2]:
+            lbl = f"📘 {_short_btn_label(s['name'], 18)} ({s['total']})"
+            row.append(InlineKeyboardButton(lbl, callback_data=f"pwj:{tok}:s:{s['index']}:{page}"))
+        rows.append(row)
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"pwj:{tok}:page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"pwj:{tok}:noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("➡️ Next", callback_data=f"pwj:{tok}:page:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"pwj:{tok}:cancel")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _launch_pw_json_download(
+    bot: Client,
+    orig_msg: Message,
+    items: list,
+    editable: Message,
+    default_batch_name: str,
+    default_token: str,
+):
+    try:
+        try:
+            await editable.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await run_batch_items(
+            bot,
+            orig_msg,
+            items,
+            editable=editable,
+            default_batch_name=default_batch_name,
+            default_token=default_token,
+        )
+    except Exception as ex:
+        logger.exception(f"PW JSON batch task error: {ex}")
+        try:
+            await orig_msg.reply_text(f"❌ **Batch download error:**\n`{ex}`")
+        except Exception:
+            pass
+
+
+async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
+    parts = (query.data or "").split(":")
+    if len(parts) < 3:
+        await query.answer("❌ Invalid action.", show_alert=True)
+        return
+
+    tok = parts[1]
+    action = parts[2]
+    sess = PW_JSON_SESSIONS.get(tok)
+    if not sess:
+        await query.answer("⚠️ Session expired! Please upload the JSON file again.", show_alert=True)
+        return
+
+    if query.from_user.id != sess["user_id"]:
+        await query.answer("⛔ Yeh menu aapke liye nahi hai.", show_alert=True)
+        return
+
+    if action == "noop":
+        await query.answer()
+        return
+
+    if sess.get("started"):
+        await query.answer("⏳ Download is already running for this JSON!", show_alert=True)
+        return
+
+    if action == "cancel":
+        PW_JSON_SESSIONS.pop(tok, None)
+        await query.answer("❌ Cancelled")
+        try:
+            await query.message.edit_text(
+                "❌ <b>Menu closed.</b>\n<i>PW JSON credentials remain saved for later use.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+        return
+
+    if action == "save":
+        batch_name = html.escape(str(sess.get("batch_name") or "PW_Batch"))
+        indexed_cnt = sess.get("idx_info", {}).get("total_indexed", 0)
+        PW_JSON_SESSIONS.pop(tok, None)
+        await query.answer("✅ Credentials saved!")
+        try:
+            await query.message.edit_text(
+                f"✅ <b>PW JSON Credentials Saved Successfully!</b>\n\n"
+                f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
+                f"🔐 <b>Total Indexed Videos :</b> <code>{indexed_cnt}</code>\n\n"
+                f"✨ <i>Now any PW `.txt` file or PW video link you send will automatically resolve via PW Play API!</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+        return
+
+    if action in ("home", "page"):
+        page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        await query.answer()
+        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=None, page=page)
+        try:
+            await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if action == "s":
+        subj_idx = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else -1
+        page = int(parts[4]) if len(parts) > 4 and parts[4].lstrip("-").isdigit() else 0
+        await query.answer()
+        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=subj_idx, page=page)
+        try:
+            await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if action == "d":
+        subj_idx = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else -1
+        mode = parts[4] if len(parts) > 4 else "all"
+        if mode not in ("all", "videos", "pdfs", "notes", "dpp"):
+            mode = "all"
+
+        raw_data = sess.get("data")
+        if not raw_data:
+            await query.answer("⚠️ JSON data cleared. Re-upload file.", show_alert=True)
+            return
+
+        parsed = pw_manager.parse_pw_json_items(
+            raw_data,
+            mode=mode,
+            subject_index=(None if subj_idx < 0 else subj_idx),
+        )
+        items = parsed.get("items", [])
+        if not items:
+            await query.answer(f"❌ Is selection mein koi {mode.upper()} item nahi hai!", show_alert=True)
+            return
+
+        user_id = query.from_user.id
+        allowed, _, err = db.check_access(user_id)
+        if not allowed:
+            await query.answer("⛔ Access denied / Free limit reached!", show_alert=True)
+            await sess["orig_msg"].reply_text(err)
+            return
+
+        sess["started"] = True
+        sess.pop("data", None)  # Free JSON payload RAM once items are extracted
+        await query.answer(f"🚀 {len(items)} items selected!")
+
+        bname = sess.get("batch_name") or "PW_Batch"
+        if parsed.get("selected_subject"):
+            bname = f"{bname} - {parsed['selected_subject']}"
+
+        asyncio.create_task(
+            _launch_pw_json_download(
+                bot,
+                sess["orig_msg"],
+                items,
+                query.message,
+                bname,
+                sess.get("token") or "",
+            )
+        )
+        return
+
+    await query.answer()
+
+
 @bot.on_callback_query()
 async def callback_handler(bot: Client, query: CallbackQuery):
     data = query.data
     user_id = query.from_user.id
     is_adm = is_admin(user_id)
+
+    if data and data.startswith("pwj:"):
+        await _handle_pw_json_callback(bot, query)
+        return
 
     if data == "cp_help":
         await query.answer()
@@ -1350,69 +1640,18 @@ async def handle_batch_json(bot: Client, m: Message, file_path: str):
 
     loop = asyncio.get_event_loop()
     idx_info = await loop.run_in_executor(None, pw_manager.save_pw_json_index, user_id, data)
-    parsed_all = pw_manager.parse_pw_json_items(data, mode="all")
+    parsed_all = await loop.run_in_executor(None, pw_manager.parse_pw_json_items, data, "all")
+    subjects = await loop.run_in_executor(None, pw_manager.analyze_pw_json_subjects, data)
 
-    batch_name = parsed_all.get("batch_name") or "PW_Batch"
-    batch_id = parsed_all.get("batch_id") or ""
-    json_token = parsed_all.get("token") or ""
-    stats = parsed_all.get("stats", {})
+    tok = _create_pw_json_session(user_id, m, data, idx_info, parsed_all, subjects)
+    dash_text, dash_markup = _build_pw_json_dashboard(tok, PW_JSON_SESSIONS[tok])
 
     await editable.edit(
-        f"📦 <b>PW Batch JSON Loaded & Credentials Saved!</b>\n\n"
-        f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
-        f"🆔 <b>Batch ID :</b> <code>{batch_id}</code>\n"
-        f"🎬 <b>Lectures :</b> <code>{stats.get('videos', 0)}</code>\n"
-        f"📄 <b>Notes & DPPs :</b> <code>{stats.get('pdfs', 0)}</code>\n"
-        f"🔐 <b>Indexed Credentials :</b> <code>{idx_info.get('total_indexed', 0)} videos</code>\n\n"
-        f"👉 <b>What would you like to do?</b>\n"
-        f"• Send <code>all</code> — Download Videos + PDFs\n"
-        f"• Send <code>videos</code> — Download ONLY Lectures\n"
-        f"• Send <code>pdfs</code> — Download ONLY Notes & DPPs\n"
-        f"• Send <code>save</code> — Save credentials only (use later with .txt or links)",
-        parse_mode=ParseMode.HTML
+        dash_text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=dash_markup,
     )
-
-    choice_msg: Message = await bot.listen(editable.chat.id)
-    choice = (choice_msg.text or "all").strip().lower()
-    await choice_msg.delete(True)
-
-    if choice in ("save", "onlysave", "no", "cancel"):
-        await editable.edit(
-            f"✅ <b>PW JSON Credentials Saved Successfully!</b>\n\n"
-            f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
-            f"🔐 <b>Total Indexed Videos :</b> <code>{idx_info.get('total_indexed', 0)}</code>\n\n"
-            f"✨ <i>Now any PW `.txt` file or PW video link you send will automatically resolve via PW Play API!</i>",
-            parse_mode=ParseMode.HTML
-        )
-        return
-
-    allowed, rem, err = db.check_access(user_id)
-    if not allowed:
-        await editable.delete()
-        await m.reply_text(err)
-        return
-
-    mode = "all"
-    if choice in ("videos", "video", "vid", "lectures", "v"):
-        mode = "videos"
-    elif choice in ("pdfs", "pdf", "notes", "dpp", "p"):
-        mode = "pdfs"
-
-    parsed = parsed_all if mode == "all" else pw_manager.parse_pw_json_items(data, mode=mode)
-    items = parsed.get("items", [])
-
-    if not items:
-        await editable.edit(f"❌ **No downloadable items found for mode `{mode}` in this JSON!**")
-        return
-
-    await run_batch_items(
-        bot,
-        m,
-        items,
-        editable=editable,
-        default_batch_name=batch_name,
-        default_token=json_token
-    )
+    return
 
 
 async def run_batch_items(
@@ -1669,7 +1908,7 @@ async def run_batch_items(
                         os.remove(ka)
                     except Exception:
                         pass
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(1)
             continue
 
         # 1. Drive
@@ -1802,7 +2041,7 @@ async def run_batch_items(
             if not db.is_paid(user_id):
                 db.increment_downloads(user_id, 1)
 
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(1)
         except FloodWait as e:
             await asyncio.sleep(e.value)
             continue
