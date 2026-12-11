@@ -200,7 +200,7 @@ async def help_handler(bot: Client, m: Message):
 
 
 PW_JSON_SESSIONS = {}
-_PW_SUBJECTS_PER_PAGE = 40
+_PW_ITEMS_PER_PAGE = 40
 
 
 def _short_btn_label(text: str, max_len: int = 18) -> str:
@@ -226,13 +226,105 @@ def _create_pw_json_session(user_id: int, orig_msg: Message, data: dict, idx_inf
         "stats": parsed_all.get("stats", {}),
         "idx_info": idx_info,
         "subjects": subjects,
+        "s_page": 0,
+        "t_page": 0,
         "started": False,
     }
     return tok
 
 
-def _build_pw_json_dashboard(tok: str, sess: dict, subject_idx: int = None, page: int = 0):
-    """Builds interactive Telegram message text & InlineKeyboardMarkup for batch or single subject."""
+def _build_mode_rows(
+    tok: str,
+    subj_idx: int,
+    topic_idx: int,
+    stats: dict,
+    all_label: str = "All",
+    include_save: bool = False,
+) -> list:
+    """Shared action button rows for Batch, Subject, and Topic levels."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                f"📦 {all_label} ({stats.get('total', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:all",
+            ),
+            InlineKeyboardButton(
+                f"🎬 Videos ({stats.get('videos', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:videos",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"📄 Notes PDF ({stats.get('notes', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:notes",
+            ),
+            InlineKeyboardButton(
+                f"📝 DPP ({stats.get('dpp', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:dpp",
+            ),
+        ],
+    ]
+    if include_save:
+        rows.append([
+            InlineKeyboardButton(
+                f"📚 PDF + DPP ({stats.get('pdfs', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:pdfs",
+            ),
+            InlineKeyboardButton("💾 Save Creds Only", callback_data=f"pwj:{tok}:save"),
+        ])
+    elif stats.get("pdfs", 0) > 0:
+        rows.append([
+            InlineKeyboardButton(
+                f"📚 All PDF + DPP ({stats.get('pdfs', 0)})",
+                callback_data=f"pwj:{tok}:d:{subj_idx}:{topic_idx}:pdfs",
+            ),
+        ])
+    return rows
+
+
+def _append_grid_and_pagination(
+    rows: list,
+    tok: str,
+    entries: list,
+    page: int,
+    emoji: str,
+    make_item_cb,
+    make_page_cb,
+):
+    """Appends a 2-column button grid plus optional Prev/Next navigation."""
+    total_items = len(entries)
+    if total_items == 0:
+        return
+    total_pages = max(1, (total_items + _PW_ITEMS_PER_PAGE - 1) // _PW_ITEMS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start_i = page * _PW_ITEMS_PER_PAGE
+    page_entries = entries[start_i : start_i + _PW_ITEMS_PER_PAGE]
+
+    for i in range(0, len(page_entries), 2):
+        row = []
+        for entry in page_entries[i : i + 2]:
+            lbl = f"{emoji} {_short_btn_label(entry['name'], 18)} ({entry['total']})"
+            row.append(InlineKeyboardButton(lbl, callback_data=make_item_cb(entry, page)))
+        rows.append(row)
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=make_page_cb(page - 1)))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"pwj:{tok}:noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("➡️ Next", callback_data=make_page_cb(page + 1)))
+        rows.append(nav_row)
+
+
+def _build_pw_json_dashboard(
+    tok: str,
+    sess: dict,
+    subject_idx: int = None,
+    topic_idx: int = None,
+    page: int = 0,
+):
+    """Builds 3-level interactive Telegram menu: Batch -> Subject (+Topics) -> Topic."""
     batch_name = html.escape(str(sess.get("batch_name") or "PW_Batch"))
     batch_id = html.escape(str(sess.get("batch_id") or ""))
     stats = sess.get("stats", {})
@@ -243,43 +335,63 @@ def _build_pw_json_dashboard(tok: str, sess: dict, subject_idx: int = None, page
         sub = next((s for s in subjects if s["index"] == subject_idx), None)
         if sub is not None:
             sub_name = html.escape(str(sub["name"]))
+            topics = sub.get("topics", [])
+
+            # Level 3: Specific Topic selected inside Subject
+            if topic_idx is not None:
+                top = next((t for t in topics if t["index"] == topic_idx), None)
+                if top is not None:
+                    top_name = html.escape(str(top["name"]))
+                    text = (
+                        f"📂 <b>Topic Selected :</b> <code>{top_name}</code>\n"
+                        f"📘 <b>Subject :</b> <code>{sub_name}</code>\n"
+                        f"📚 <b>Batch :</b> <code>{batch_name}</code>\n\n"
+                        f"🎬 <b>Lectures (Videos) :</b> <code>{top['videos']}</code>\n"
+                        f"📄 <b>Notes PDF :</b> <code>{top['notes']}</code>\n"
+                        f"📝 <b>DPP PDF :</b> <code>{top['dpp']}</code>\n"
+                        f"📦 <b>Total Items :</b> <code>{top['total']}</code>\n\n"
+                        f"👇 <b>Choose what to download from this Topic:</b>"
+                    )
+                    rows = _build_mode_rows(tok, subject_idx, topic_idx, top, all_label="Topic All")
+                    t_page = sess.get("t_page", 0)
+                    rows.append([
+                        InlineKeyboardButton(
+                            f"⬅️ {_short_btn_label(sub['name'], 14)} Topics",
+                            callback_data=f"pwj:{tok}:s:{subject_idx}:{t_page}",
+                        ),
+                        InlineKeyboardButton("🏠 All Subjects", callback_data=f"pwj:{tok}:home"),
+                        InlineKeyboardButton("❌ Cancel", callback_data=f"pwj:{tok}:cancel"),
+                    ])
+                    return text, InlineKeyboardMarkup(rows)
+
+            # Level 2: Subject selected (shows Subject All/Video/PDF/DPP + Topic buttons!)
             text = (
                 f"📘 <b>Subject Selected :</b> <code>{sub_name}</code>\n"
                 f"📚 <b>Batch :</b> <code>{batch_name}</code>\n\n"
                 f"🎬 <b>Lectures (Videos) :</b> <code>{sub['videos']}</code>\n"
                 f"📄 <b>Notes PDF :</b> <code>{sub['notes']}</code>\n"
                 f"📝 <b>DPP PDF :</b> <code>{sub['dpp']}</code>\n"
+                f"📂 <b>Topics Found :</b> <code>{len(topics)}</code>\n"
                 f"📦 <b>Total Items :</b> <code>{sub['total']}</code>\n\n"
-                f"👇 <b>Choose what to download from this Subject:</b>"
+                f"👇 <b>Download poora Subject (All / Videos / PDF / DPP) OR select a Topic below:</b>"
             )
-            rows = [
-                [
-                    InlineKeyboardButton(f"📦 Subject All ({sub['total']})", callback_data=f"pwj:{tok}:d:{subject_idx}:all"),
-                    InlineKeyboardButton(f"🎬 Videos ({sub['videos']})", callback_data=f"pwj:{tok}:d:{subject_idx}:videos"),
-                ],
-                [
-                    InlineKeyboardButton(f"📄 Notes PDF ({sub['notes']})", callback_data=f"pwj:{tok}:d:{subject_idx}:notes"),
-                    InlineKeyboardButton(f"📝 DPP ({sub['dpp']})", callback_data=f"pwj:{tok}:d:{subject_idx}:dpp"),
-                ],
-            ]
-            if sub["pdfs"] > 0:
-                rows.append([
-                    InlineKeyboardButton(f"📚 All PDF + DPP ({sub['pdfs']})", callback_data=f"pwj:{tok}:d:{subject_idx}:pdfs"),
-                ])
+            rows = _build_mode_rows(tok, subject_idx, -1, sub, all_label="Subject All")
+            _append_grid_and_pagination(
+                rows,
+                tok,
+                topics,
+                page,
+                "📂",
+                lambda t, _p: f"pwj:{tok}:t:{subject_idx}:{t['index']}",
+                lambda p: f"pwj:{tok}:s:{subject_idx}:{p}",
+            )
             rows.append([
-                InlineKeyboardButton("⬅️ All Subjects", callback_data=f"pwj:{tok}:home:{page}"),
+                InlineKeyboardButton("⬅️ All Subjects", callback_data=f"pwj:{tok}:home"),
                 InlineKeyboardButton("❌ Cancel", callback_data=f"pwj:{tok}:cancel"),
             ])
             return text, InlineKeyboardMarkup(rows)
 
-    # Full Batch Overview + Subject Grid
-    total_subjects = len(subjects)
-    total_pages = max(1, (total_subjects + _PW_SUBJECTS_PER_PAGE - 1) // _PW_SUBJECTS_PER_PAGE)
-    page = max(0, min(page, total_pages - 1))
-    start_i = page * _PW_SUBJECTS_PER_PAGE
-    end_i = min(start_i + _PW_SUBJECTS_PER_PAGE, total_subjects)
-    page_subjects = subjects[start_i:end_i]
-
+    # Level 1: Full Batch Overview + Subject Grid
     text = (
         f"📦 <b>PW Batch JSON Loaded &amp; Credentials Saved!</b>\n\n"
         f"📚 <b>Batch :</b> <code>{batch_name}</code>\n"
@@ -287,42 +399,20 @@ def _build_pw_json_dashboard(tok: str, sess: dict, subject_idx: int = None, page
         f"🎬 <b>Lectures (Videos) :</b> <code>{stats.get('videos', 0)}</code>\n"
         f"📄 <b>Notes PDF :</b> <code>{stats.get('notes', 0)}</code>\n"
         f"📝 <b>DPP PDF :</b> <code>{stats.get('dpp', 0)}</code>\n"
-        f"📖 <b>Subjects Found :</b> <code>{total_subjects}</code>\n"
+        f"📖 <b>Subjects Found :</b> <code>{len(subjects)}</code>\n"
         f"🔐 <b>Indexed Credentials :</b> <code>{idx_info.get('total_indexed', 0)} videos</code>\n\n"
         f"👇 <b>Download Full Batch (All / Videos / PDF / DPP) OR select a Subject below:</b>"
     )
-
-    rows = [
-        [
-            InlineKeyboardButton(f"📦 All ({stats.get('total', 0)})", callback_data=f"pwj:{tok}:d:-1:all"),
-            InlineKeyboardButton(f"🎬 Videos ({stats.get('videos', 0)})", callback_data=f"pwj:{tok}:d:-1:videos"),
-        ],
-        [
-            InlineKeyboardButton(f"📄 Notes PDF ({stats.get('notes', 0)})", callback_data=f"pwj:{tok}:d:-1:notes"),
-            InlineKeyboardButton(f"📝 DPP ({stats.get('dpp', 0)})", callback_data=f"pwj:{tok}:d:-1:dpp"),
-        ],
-        [
-            InlineKeyboardButton(f"📚 PDF + DPP ({stats.get('pdfs', 0)})", callback_data=f"pwj:{tok}:d:-1:pdfs"),
-            InlineKeyboardButton("💾 Save Creds Only", callback_data=f"pwj:{tok}:save"),
-        ],
-    ]
-
-    for i in range(0, len(page_subjects), 2):
-        row = []
-        for s in page_subjects[i : i + 2]:
-            lbl = f"📘 {_short_btn_label(s['name'], 18)} ({s['total']})"
-            row.append(InlineKeyboardButton(lbl, callback_data=f"pwj:{tok}:s:{s['index']}:{page}"))
-        rows.append(row)
-
-    if total_pages > 1:
-        nav_row = []
-        if page > 0:
-            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"pwj:{tok}:page:{page - 1}"))
-        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"pwj:{tok}:noop"))
-        if page + 1 < total_pages:
-            nav_row.append(InlineKeyboardButton("➡️ Next", callback_data=f"pwj:{tok}:page:{page + 1}"))
-        rows.append(nav_row)
-
+    rows = _build_mode_rows(tok, -1, -1, stats, all_label="All", include_save=True)
+    _append_grid_and_pagination(
+        rows,
+        tok,
+        subjects,
+        page,
+        "📘",
+        lambda s, _p: f"pwj:{tok}:s:{s['index']}:0",
+        lambda p: f"pwj:{tok}:page:{p}",
+    )
     rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"pwj:{tok}:cancel")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -413,9 +503,10 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
         return
 
     if action in ("home", "page"):
-        page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        if action == "page" and len(parts) > 3 and parts[3].lstrip("-").isdigit():
+            sess["s_page"] = int(parts[3])
         await query.answer()
-        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=None, page=page)
+        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=None, page=sess.get("s_page", 0))
         try:
             await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
         except Exception:
@@ -424,9 +515,21 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
 
     if action == "s":
         subj_idx = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else -1
-        page = int(parts[4]) if len(parts) > 4 and parts[4].lstrip("-").isdigit() else 0
+        t_page = int(parts[4]) if len(parts) > 4 and parts[4].lstrip("-").isdigit() else 0
+        sess["t_page"] = t_page
         await query.answer()
-        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=subj_idx, page=page)
+        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=subj_idx, topic_idx=None, page=t_page)
+        try:
+            await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if action == "t":
+        subj_idx = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else -1
+        topic_idx = int(parts[4]) if len(parts) > 4 and parts[4].lstrip("-").isdigit() else -1
+        await query.answer()
+        txt, markup = _build_pw_json_dashboard(tok, sess, subject_idx=subj_idx, topic_idx=topic_idx)
         try:
             await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
         except Exception:
@@ -435,7 +538,13 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
 
     if action == "d":
         subj_idx = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else -1
-        mode = parts[4] if len(parts) > 4 else "all"
+        # Backward compatible: support d:subj:topic:mode and d:subj:mode
+        if len(parts) >= 6:
+            topic_idx = int(parts[4]) if parts[4].lstrip("-").isdigit() else -1
+            mode = parts[5]
+        else:
+            topic_idx = -1
+            mode = parts[4] if len(parts) > 4 else "all"
         if mode not in ("all", "videos", "pdfs", "notes", "dpp"):
             mode = "all"
 
@@ -448,6 +557,7 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
             raw_data,
             mode=mode,
             subject_index=(None if subj_idx < 0 else subj_idx),
+            topic_index=(None if topic_idx < 0 else topic_idx),
         )
         items = parsed.get("items", [])
         if not items:
@@ -462,12 +572,14 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
             return
 
         sess["started"] = True
-        sess.pop("data", None)  # Free JSON payload RAM once items are extracted
+        sess.pop("data", None)
         await query.answer(f"🚀 {len(items)} items selected!")
 
         bname = sess.get("batch_name") or "PW_Batch"
         if parsed.get("selected_subject"):
             bname = f"{bname} - {parsed['selected_subject']}"
+        if parsed.get("selected_topic"):
+            bname = f"{bname} - {parsed['selected_topic']}"
 
         asyncio.create_task(
             _launch_pw_json_download(

@@ -161,13 +161,26 @@ def _get_subject_name(subj: Dict[str, Any], idx: int = 0) -> str:
     )
 
 
-def _collect_subject_items(
-    subj: Dict[str, Any],
+def _get_topic_name(topic: Dict[str, Any], idx: int = 0) -> str:
+    return (
+        str(
+            topic.get("name")
+            or topic.get("topic")
+            or topic.get("title")
+            or f"Topic {idx + 1}"
+        ).strip()
+        or f"Topic {idx + 1}"
+    )
+
+
+def _collect_topic_items(
+    topic: Dict[str, Any],
     batch_id: str,
+    subject_id: str,
     mode: str = "all",
     seen_urls: Optional[set] = None,
 ) -> Tuple[List[Tuple[str, str]], int, int, int]:
-    """Extracts (items, videos_count, notes_count, dpp_count) from one PW subject dict."""
+    """Extracts (items, videos_count, notes_count, dpp_count) from one PW topic dict."""
     if seen_urls is None:
         seen_urls = set()
 
@@ -175,65 +188,97 @@ def _collect_subject_items(
     videos_count = 0
     notes_count = 0
     dpp_count = 0
-    subject_id = str(subj.get("subjectId") or "").strip()
 
-    for topic in subj.get("topics", []):
-        if not isinstance(topic, dict):
-            continue
+    if mode in ("all", "videos"):
+        for lec in topic.get("lectures", []):
+            if not isinstance(lec, dict):
+                continue
+            title = str(lec.get("title") or "Lecture").strip()
+            child_id = str(lec.get("videoId") or lec.get("childId") or "").strip()
+            raw_url = str(lec.get("url") or "").strip()
 
-        if mode in ("all", "videos"):
-            for lec in topic.get("lectures", []):
-                if not isinstance(lec, dict):
-                    continue
-                title = str(lec.get("title") or "Lecture").strip()
-                child_id = str(lec.get("videoId") or lec.get("childId") or "").strip()
-                raw_url = str(lec.get("url") or "").strip()
+            if batch_id and subject_id and child_id:
+                item_url = (
+                    f"{PW_PLAY_API}?batchId={batch_id}"
+                    f"&subjectId={subject_id}&childId={child_id}"
+                )
+            elif raw_url.startswith("http"):
+                item_url = raw_url
+            else:
+                continue
 
-                if batch_id and subject_id and child_id:
-                    item_url = (
-                        f"{PW_PLAY_API}?batchId={batch_id}"
-                        f"&subjectId={subject_id}&childId={child_id}"
-                    )
-                elif raw_url.startswith("http"):
-                    item_url = raw_url
-                else:
-                    continue
+            if item_url in seen_urls:
+                continue
+            seen_urls.add(item_url)
+            items.append((title, item_url))
+            videos_count += 1
 
-                if item_url in seen_urls:
-                    continue
-                seen_urls.add(item_url)
-                items.append((title, item_url))
-                videos_count += 1
+    if mode in ("all", "pdfs", "notes"):
+        for note in topic.get("notes", []):
+            if not isinstance(note, dict):
+                continue
+            n_url = str(note.get("url") or "").strip()
+            if not n_url.startswith("http") or n_url in seen_urls:
+                continue
+            seen_urls.add(n_url)
+            n_title = str(note.get("name") or "Notes").strip()
+            items.append((n_title, n_url))
+            notes_count += 1
 
-        if mode in ("all", "pdfs", "notes"):
-            for note in topic.get("notes", []):
-                if not isinstance(note, dict):
-                    continue
-                n_url = str(note.get("url") or "").strip()
-                if not n_url.startswith("http") or n_url in seen_urls:
-                    continue
-                seen_urls.add(n_url)
-                n_title = str(note.get("name") or "Notes").strip()
-                items.append((n_title, n_url))
-                notes_count += 1
-
-        if mode in ("all", "pdfs", "dpp"):
-            for dpp in topic.get("dpp", []):
-                if not isinstance(dpp, dict):
-                    continue
-                d_url = str(dpp.get("url") or "").strip()
-                if not d_url.startswith("http") or d_url in seen_urls:
-                    continue
-                seen_urls.add(d_url)
-                d_title = str(dpp.get("name") or "DPP").strip()
-                items.append((d_title, d_url))
-                dpp_count += 1
+    if mode in ("all", "pdfs", "dpp"):
+        for dpp in topic.get("dpp", []):
+            if not isinstance(dpp, dict):
+                continue
+            d_url = str(dpp.get("url") or "").strip()
+            if not d_url.startswith("http") or d_url in seen_urls:
+                continue
+            seen_urls.add(d_url)
+            d_title = str(dpp.get("name") or "DPP").strip()
+            items.append((d_title, d_url))
+            dpp_count += 1
 
     return items, videos_count, notes_count, dpp_count
 
 
+def _collect_subject_items(
+    subj: Dict[str, Any],
+    batch_id: str,
+    mode: str = "all",
+    seen_urls: Optional[set] = None,
+    topic_index: Optional[int] = None,
+) -> Tuple[List[Tuple[str, str]], int, int, int, str]:
+    """Extracts (items, videos_count, notes_count, dpp_count, selected_topic) from one PW subject."""
+    if seen_urls is None:
+        seen_urls = set()
+
+    items: List[Tuple[str, str]] = []
+    videos_count = 0
+    notes_count = 0
+    dpp_count = 0
+    selected_topic = ""
+    subject_id = str(subj.get("subjectId") or "").strip()
+
+    for t_idx, topic in enumerate(subj.get("topics", [])):
+        if not isinstance(topic, dict):
+            continue
+        if topic_index is not None and t_idx != topic_index:
+            continue
+        if topic_index is not None:
+            selected_topic = _get_topic_name(topic, t_idx)
+
+        t_items, tv, tn, td = _collect_topic_items(
+            topic, batch_id, subject_id, mode=mode, seen_urls=seen_urls
+        )
+        items.extend(t_items)
+        videos_count += tv
+        notes_count += tn
+        dpp_count += td
+
+    return items, videos_count, notes_count, dpp_count, selected_topic
+
+
 def analyze_pw_json_subjects(data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Returns per-subject metadata & downloadable counts for interactive subject selection."""
+    """Returns per-subject and per-topic metadata & counts for interactive button navigation."""
     batch_info = data.get("batch") or {}
     batch_id = str(batch_info.get("id") or "").strip()
     subjects_out: List[Dict[str, Any]] = []
@@ -241,18 +286,49 @@ def analyze_pw_json_subjects(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     for idx, subj in enumerate(data.get("subjects", [])):
         if not isinstance(subj, dict):
             continue
-        sub_items, v_cnt, n_cnt, d_cnt = _collect_subject_items(subj, batch_id, mode="all")
-        if not sub_items:
+        subject_id = str(subj.get("subjectId") or "").strip()
+        topics_out: List[Dict[str, Any]] = []
+        sub_seen = set()
+        sub_videos = 0
+        sub_notes = 0
+        sub_dpp = 0
+
+        for t_idx, topic in enumerate(subj.get("topics", [])):
+            if not isinstance(topic, dict):
+                continue
+            t_items, tv, tn, td = _collect_topic_items(topic, batch_id, subject_id, mode="all")
+            if t_items:
+                topics_out.append({
+                    "index": t_idx,
+                    "topic_id": str(topic.get("topicId") or "").strip(),
+                    "name": _get_topic_name(topic, t_idx),
+                    "videos": tv,
+                    "notes": tn,
+                    "dpp": td,
+                    "pdfs": tn + td,
+                    "total": len(t_items),
+                })
+            # Track subject-level unique counts consistently with parse_pw_json_items
+            u_items, uv, un, ud = _collect_topic_items(
+                topic, batch_id, subject_id, mode="all", seen_urls=sub_seen
+            )
+            sub_videos += uv
+            sub_notes += un
+            sub_dpp += ud
+
+        sub_total = sub_videos + sub_notes + sub_dpp
+        if sub_total == 0:
             continue
         subjects_out.append({
             "index": idx,
-            "subject_id": str(subj.get("subjectId") or "").strip(),
+            "subject_id": subject_id,
             "name": _get_subject_name(subj, idx),
-            "videos": v_cnt,
-            "notes": n_cnt,
-            "dpp": d_cnt,
-            "pdfs": n_cnt + d_cnt,
-            "total": len(sub_items),
+            "videos": sub_videos,
+            "notes": sub_notes,
+            "dpp": sub_dpp,
+            "pdfs": sub_notes + sub_dpp,
+            "total": sub_total,
+            "topics": topics_out,
         })
 
     return subjects_out
@@ -263,10 +339,12 @@ def parse_pw_json_items(
     mode: str = "all",
     subject_id: Optional[str] = None,
     subject_index: Optional[int] = None,
+    topic_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Extracts downloadable items (lectures, notes, DPPs) from a PW batch JSON.
     mode: 'all' | 'videos' | 'pdfs' | 'notes' | 'dpp'
+    Optionally filtered by subject_index / subject_id and topic_index.
     """
     batch_info = data.get("batch") or {}
     batch_id = str(batch_info.get("id") or "").strip()
@@ -279,6 +357,7 @@ def parse_pw_json_items(
     dpp_count = 0
     seen_urls = set()
     selected_subject = ""
+    selected_topic = ""
 
     for idx, subj in enumerate(data.get("subjects", [])):
         if not isinstance(subj, dict):
@@ -291,9 +370,11 @@ def parse_pw_json_items(
         if subject_index is not None or subject_id:
             selected_subject = _get_subject_name(subj, idx)
 
-        sub_items, v_cnt, n_cnt, d_cnt = _collect_subject_items(
-            subj, batch_id, mode=mode, seen_urls=seen_urls
+        sub_items, v_cnt, n_cnt, d_cnt, t_name = _collect_subject_items(
+            subj, batch_id, mode=mode, seen_urls=seen_urls, topic_index=topic_index
         )
+        if t_name:
+            selected_topic = t_name
         items.extend(sub_items)
         videos_count += v_cnt
         notes_count += n_cnt
@@ -304,6 +385,7 @@ def parse_pw_json_items(
         "batch_id": batch_id,
         "batch_name": batch_name,
         "selected_subject": selected_subject,
+        "selected_topic": selected_topic,
         "token": token,
         "items": items,
         "stats": {
