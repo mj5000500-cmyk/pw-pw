@@ -290,6 +290,7 @@ def _append_grid_and_pagination(
     emoji: str,
     make_item_cb,
     make_page_cb,
+    prefix: str = "pwj",
 ):
     """Appends a 2-column button grid plus optional Prev/Next navigation."""
     total_items = len(entries)
@@ -311,7 +312,7 @@ def _append_grid_and_pagination(
         nav_row = []
         if page > 0:
             nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=make_page_cb(page - 1)))
-        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"pwj:{tok}:noop"))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"{prefix}:{tok}:noop"))
         if page + 1 < total_pages:
             nav_row.append(InlineKeyboardButton("➡️ Next", callback_data=make_page_cb(page + 1)))
         rows.append(nav_row)
@@ -596,6 +597,202 @@ async def _handle_pw_json_callback(bot: Client, query: CallbackQuery):
     await query.answer()
 
 
+TXT_BATCH_SESSIONS = {}
+
+
+def _create_txt_session(user_id: int, orig_msg: Message, tree: dict) -> str:
+    """Stores parsed .txt folder/topic tree briefly for interactive button navigation."""
+    while len(TXT_BATCH_SESSIONS) >= 20:
+        oldest_key = next(iter(TXT_BATCH_SESSIONS))
+        TXT_BATCH_SESSIONS.pop(oldest_key, None)
+    tok = uuid.uuid4().hex[:8]
+    TXT_BATCH_SESSIONS[tok] = {
+        "user_id": user_id,
+        "orig_msg": orig_msg,
+        "tree": tree,
+        "started": False,
+    }
+    return tok
+
+
+def _build_txt_dashboard(tok: str, sess: dict, node_id: int = 0, page: int = 0):
+    """Builds interactive Telegram menu for Classplus / Batch .txt folders, topics, and All/Videos/PDFs."""
+    tree = sess.get("tree", {})
+    nodes = tree.get("nodes", {})
+    node = nodes.get(node_id) or nodes.get(0)
+    if not node:
+        return "❌ <b>Empty .txt session.</b>", InlineKeyboardMarkup([])
+
+    course_name = html.escape(str(tree.get("course_name") or "Batch_TXT"))
+    child_entries = [
+        {"id": cid, "name": nodes[cid]["display_name"], "total": nodes[cid]["total"]}
+        for cid in node.get("children", [])
+        if cid in nodes and nodes[cid]["total"] > 0
+    ]
+
+    if node["id"] == 0:
+        header = (
+            f"📄 <b>Batch .txt Analyzed!</b>\n\n"
+            f"📚 <b>Course :</b> <code>{course_name}</code>\n"
+            f"🎬 <b>Videos :</b> <code>{node['videos']}</code>\n"
+            f"📄 <b>PDFs / Docs :</b> <code>{node['pdfs']}</code>\n"
+        )
+        if child_entries:
+            header += f"📂 <b>Folders / Topics :</b> <code>{len(child_entries)}</code>\n"
+        header += (
+            f"📦 <b>Total Links :</b> <code>{node['total']}</code>\n\n"
+            f"👇 <b>Download Full Batch (All / Videos / PDFs) OR select a Folder/Topic below:</b>"
+        )
+        all_lbl = f"📦 All ({node['total']})"
+    else:
+        _, _, breadcrumb = helper.get_txt_tree_items(tree, node_id=node["id"], mode="all")
+        disp = html.escape(str(node["display_name"]))
+        path_esc = html.escape(breadcrumb)
+        header = (
+            f"📂 <b>Selected Topic :</b> <code>{disp}</code>\n"
+            f"🧭 <b>Path :</b> <code>{path_esc}</code>\n\n"
+            f"🎬 <b>Videos :</b> <code>{node['videos']}</code>\n"
+            f"📄 <b>PDFs / Docs :</b> <code>{node['pdfs']}</code>\n"
+        )
+        if child_entries:
+            header += f"📂 <b>Sub-Topics :</b> <code>{len(child_entries)}</code>\n"
+        header += (
+            f"📦 <b>Total Items :</b> <code>{node['total']}</code>\n\n"
+            f"👇 <b>Download this Topic (All / Videos / PDFs)"
+            + (" OR pick a Sub-Topic below:</b>" if child_entries else ":</b>")
+        )
+        all_lbl = f"📦 Folder All ({node['total']})"
+
+    rows = [
+        [
+            InlineKeyboardButton(all_lbl, callback_data=f"txj:{tok}:d:{node['id']}:all"),
+        ],
+        [
+            InlineKeyboardButton(f"🎬 Videos ({node['videos']})", callback_data=f"txj:{tok}:d:{node['id']}:videos"),
+            InlineKeyboardButton(f"📄 PDFs ({node['pdfs']})", callback_data=f"txj:{tok}:d:{node['id']}:pdfs"),
+        ],
+    ]
+
+    if child_entries:
+        emoji = "📘" if node["id"] == 0 else "📂"
+        _append_grid_and_pagination(
+            rows,
+            tok,
+            child_entries,
+            page,
+            emoji,
+            lambda e, _p: f"txj:{tok}:n:{e['id']}:0",
+            lambda p: f"txj:{tok}:n:{node['id']}:{p}",
+            prefix="txj",
+        )
+
+    if node["id"] == 0:
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"txj:{tok}:cancel")])
+    else:
+        parent_id = node.get("parent_id") or 0
+        nav = []
+        if parent_id != 0:
+            nav.append(InlineKeyboardButton("⬅️ Back", callback_data=f"txj:{tok}:n:{parent_id}:0"))
+            nav.append(InlineKeyboardButton("🏠 Root", callback_data=f"txj:{tok}:n:0:0"))
+        else:
+            nav.append(InlineKeyboardButton("⬅️ All Topics", callback_data=f"txj:{tok}:n:0:0"))
+        nav.append(InlineKeyboardButton("❌ Cancel", callback_data=f"txj:{tok}:cancel"))
+        rows.append(nav)
+
+    return header, InlineKeyboardMarkup(rows)
+
+
+async def _handle_txt_callback(bot: Client, query: CallbackQuery):
+    parts = (query.data or "").split(":")
+    if len(parts) < 3:
+        await query.answer("❌ Invalid action.", show_alert=True)
+        return
+
+    tok = parts[1]
+    action = parts[2]
+    sess = TXT_BATCH_SESSIONS.get(tok)
+    if not sess:
+        await query.answer("⚠️ Session expired! Please resend the .txt file.", show_alert=True)
+        return
+
+    if query.from_user.id != sess["user_id"]:
+        await query.answer("⛔ Yeh menu aapke liye nahi hai.", show_alert=True)
+        return
+
+    if action == "noop":
+        await query.answer()
+        return
+
+    if sess.get("started"):
+        await query.answer("⏳ Download is already running for this .txt!", show_alert=True)
+        return
+
+    if action == "cancel":
+        TXT_BATCH_SESSIONS.pop(tok, None)
+        await query.answer("❌ Cancelled")
+        try:
+            await query.message.edit_text(
+                "❌ <b>.txt Menu closed.</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+        return
+
+    if action == "n":
+        nid = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        page = int(parts[4]) if len(parts) > 4 and parts[4].lstrip("-").isdigit() else 0
+        await query.answer()
+        txt, markup = _build_txt_dashboard(tok, sess, node_id=nid, page=page)
+        try:
+            await query.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if action == "d":
+        nid = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        mode = parts[4] if len(parts) > 4 else "all"
+        if mode not in ("all", "videos", "pdfs"):
+            mode = "all"
+
+        tree = sess.get("tree")
+        if not tree:
+            await query.answer("⚠️ .txt data cleared. Please resend file.", show_alert=True)
+            return
+
+        items, _, batch_label = helper.get_txt_tree_items(tree, node_id=nid, mode=mode)
+        if not items:
+            await query.answer(f"❌ Is selection mein koi {mode.upper()} item nahi hai!", show_alert=True)
+            return
+
+        user_id = query.from_user.id
+        allowed, _, err = db.check_access(user_id)
+        if not allowed:
+            await query.answer("⛔ Access denied / Free limit reached!", show_alert=True)
+            await sess["orig_msg"].reply_text(err)
+            return
+
+        sess["started"] = True
+        sess.pop("tree", None)
+        await query.answer(f"🚀 {len(items)} items selected!")
+
+        asyncio.create_task(
+            _launch_pw_json_download(
+                bot,
+                sess["orig_msg"],
+                items,
+                query.message,
+                batch_label,
+                "",
+            )
+        )
+        return
+
+    await query.answer()
+
+
 @bot.on_callback_query()
 async def callback_handler(bot: Client, query: CallbackQuery):
     data = query.data
@@ -604,6 +801,9 @@ async def callback_handler(bot: Client, query: CallbackQuery):
 
     if data and data.startswith("pwj:"):
         await _handle_pw_json_callback(bot, query)
+        return
+    if data and data.startswith("txj:"):
+        await _handle_txt_callback(bot, query)
         return
 
     if data == "cp_help":
@@ -1709,17 +1909,23 @@ async def handle_batch_txt(bot: Client, m: Message, file_path: str):
         await editable.edit(f"❌ **Invalid file or cannot read:**\n`{e}`")
         return
 
-    items = []
-    for line in lines:
-        title, url = helper.parse_txt_line(line)
-        if url:
-            items.append((title, url))
+    raw_fname = getattr(getattr(m, "document", None), "file_name", None) or os.path.basename(file_path)
+    default_bname = os.path.splitext(raw_fname)[0].replace("_", " ").strip() or "Batch_TXT"
 
-    if not items:
+    loop = asyncio.get_event_loop()
+    tree = await loop.run_in_executor(None, helper.parse_batch_txt_tree, lines, default_bname)
+
+    if tree["nodes"][0]["total"] == 0:
         await editable.edit("❌ **No valid links found in the .txt file!**")
         return
 
-    await run_batch_items(bot, m, items, editable=editable)
+    tok = _create_txt_session(user_id, m, tree)
+    dash_text, dash_markup = _build_txt_dashboard(tok, TXT_BATCH_SESSIONS[tok], node_id=0, page=0)
+    await editable.edit(
+        dash_text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=dash_markup,
+    )
 
 
 async def handle_batch_json(bot: Client, m: Message, file_path: str):
@@ -1978,11 +2184,7 @@ async def run_batch_items(
         cc1 = Ashu.format_doc_caption(str(count).zfill(3), clean_title, batch_name, raw_c)
 
         # Handling PDFs / Docs FIRST (before any video platform checks)
-        is_doc = (
-            ".pdf" in url.lower()
-            or urlparse(url).path.lower().endswith(('.pdf', '.epub', '.zip', '.doc', '.docx', '.xlsx', '.ppt', '.pptx'))
-            or clean_title.lower().endswith(('.pdf', '.epub', '.zip', '.doc', '.docx'))
-        ) and "youtu" not in url.lower()
+        is_doc = helper.is_doc_item(clean_title, url)
 
         if is_doc:
             ka = None

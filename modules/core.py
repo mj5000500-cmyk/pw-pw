@@ -175,6 +175,181 @@ def parse_txt_line(line: str) -> tuple[str, str]:
         return "", ""
 
 
+def is_doc_item(title: str, url: str) -> bool:
+    """Returns True if an item URL/title points to a document (PDF/ebook/archive/office doc)."""
+    u_low = (url or "").lower()
+    t_low = (title or "").lower()
+    if "youtu" in u_low:
+        return False
+    return (
+        ".pdf" in u_low
+        or urlparse(url or "").path.lower().endswith(('.pdf', '.epub', '.zip', '.doc', '.docx', '.xlsx', '.ppt', '.pptx'))
+        or t_low.endswith(('.pdf', '.epub', '.zip', '.doc', '.docx'))
+    )
+
+
+def _strip_parent_folder_prefix(folder_name: str, parent_full_name: str) -> str:
+    """Strips repeated 'Parent Name - ' prefix from Classplus subfolder headers for clean button labels."""
+    if parent_full_name and folder_name.startswith(parent_full_name):
+        rest = folder_name[len(parent_full_name):].lstrip(" -:\t")
+        if rest:
+            return rest
+    return folder_name
+
+
+def parse_batch_txt_tree(lines: list[str], default_name: str = "Batch_TXT") -> dict:
+    """
+    Parses a Classplus/batch .txt file into a hierarchical folder/topic tree.
+    Supports nested '📁 Folder' headers, '📚 COURSE: ...' header, loose root items, and flat .txt files.
+    """
+    course_name = (default_name or "Batch_TXT").strip()
+    nodes = {
+        0: {
+            "id": 0,
+            "parent_id": None,
+            "name": course_name,
+            "display_name": course_name,
+            "direct_items": [],
+            "children": [],
+            "videos": 0,
+            "pdfs": 0,
+            "total": 0,
+            "all_items": [],
+        }
+    }
+    stack = [(-1, 0)]  # (indent_cols, node_id)
+    next_id = 1
+    found_course_header = False
+
+    for raw_line in lines:
+        if not raw_line or not raw_line.strip():
+            continue
+
+        if not found_course_header:
+            cm = re.match(r'^\s*📚\s*COURSE\s*:\s*(.+?)\s*$', raw_line, flags=re.IGNORECASE)
+            if cm and cm.group(1).strip():
+                course_name = cm.group(1).strip()
+                nodes[0]["name"] = course_name
+                nodes[0]["display_name"] = course_name
+                found_course_header = True
+                continue
+
+        fm = re.match(r'^(\s*)📁\s*(.+?)\s*$', raw_line)
+        if fm:
+            indent = len(fm.group(1).expandtabs(2))
+            folder_name = fm.group(2).strip()
+            if not folder_name:
+                continue
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+            parent_id = stack[-1][1]
+            parent_name = "" if parent_id == 0 else nodes[parent_id]["name"]
+            disp_name = _strip_parent_folder_prefix(folder_name, parent_name)
+
+            nid = next_id
+            next_id += 1
+            nodes[nid] = {
+                "id": nid,
+                "parent_id": parent_id,
+                "name": folder_name,
+                "display_name": disp_name,
+                "direct_items": [],
+                "children": [],
+                "videos": 0,
+                "pdfs": 0,
+                "total": 0,
+                "all_items": [],
+            }
+            nodes[parent_id]["children"].append(nid)
+            stack.append((indent, nid))
+            continue
+
+        title, url = parse_txt_line(raw_line)
+        if url:
+            item_indent = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(2))
+            if item_indent > 0:
+                while len(stack) > 1 and stack[-1][0] >= item_indent:
+                    stack.pop()
+            curr_id = stack[-1][1]
+            doc_flag = is_doc_item(title, url)
+            nodes[curr_id]["direct_items"].append((title, url, doc_flag))
+
+    def finalize_node(nid: int) -> list:
+        node = nodes[nid]
+        ordered = list(node["direct_items"])
+        valid_children = []
+        for cid in node["children"]:
+            c_items = finalize_node(cid)
+            if c_items:
+                valid_children.append(cid)
+                ordered.extend(c_items)
+
+        # Expose loose direct items alongside subfolders so they stay selectable individually
+        if node["direct_items"] and valid_children:
+            nonlocal next_id
+            gid = next_id
+            next_id += 1
+            g_items = list(node["direct_items"])
+            g_pdfs = sum(1 for _, _, d in g_items if d)
+            nodes[gid] = {
+                "id": gid,
+                "parent_id": nid,
+                "name": "General / Direct Files",
+                "display_name": "General / Direct",
+                "direct_items": g_items,
+                "children": [],
+                "videos": len(g_items) - g_pdfs,
+                "pdfs": g_pdfs,
+                "total": len(g_items),
+                "all_items": g_items,
+            }
+            valid_children.insert(0, gid)
+
+        node["children"] = valid_children
+        node["all_items"] = ordered
+        p_cnt = sum(1 for _, _, d in ordered if d)
+        node["pdfs"] = p_cnt
+        node["videos"] = len(ordered) - p_cnt
+        node["total"] = len(ordered)
+        return ordered
+
+    finalize_node(0)
+    return {
+        "course_name": course_name,
+        "nodes": nodes,
+        "has_folders": len(nodes[0]["children"]) > 0,
+    }
+
+
+def get_txt_tree_items(tree: dict, node_id: int = 0, mode: str = "all") -> tuple[list, dict, str]:
+    """Extracts filtered (title, url) list, node dict, and suggested batch label for a TXT tree node."""
+    nodes = tree.get("nodes", {})
+    node = nodes.get(node_id) or nodes.get(0)
+    if not node:
+        return [], {}, "Batch_TXT"
+
+    raw_items = node.get("all_items", [])
+    if mode == "videos":
+        items = [(t, u) for t, u, is_d in raw_items if not is_d]
+    elif mode == "pdfs":
+        items = [(t, u) for t, u, is_d in raw_items if is_d]
+    else:
+        items = [(t, u) for t, u, _ in raw_items]
+
+    # Build clean breadcrumb batch name (e.g. Course - Parent - Topic)
+    parts = []
+    cur = node
+    while cur is not None:
+        if cur["id"] == 0:
+            parts.append(cur["display_name"])
+            break
+        parts.append(cur["display_name"])
+        cur = nodes.get(cur["parent_id"])
+    parts.reverse()
+    batch_label = " - ".join(p for p in parts if p)
+    return items, node, batch_label
+
+
 def compute_batch_hash(items: list) -> str:
     """Computes a consistent 16-character MD5 fingerprint for a batch list of (title, url)."""
     if not items:
