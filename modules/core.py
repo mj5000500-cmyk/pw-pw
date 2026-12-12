@@ -16,6 +16,11 @@ from urllib.parse import urlparse, urljoin
 from xml.etree import ElementTree as ET
 
 try:
+    from Crypto.Cipher import AES
+except ImportError:
+    AES = None
+
+try:
     import tgcrypto
 except ImportError:
     pass
@@ -577,6 +582,8 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
 
     global _N_M3U8DL_BROKEN
     has_mpd = ".mpd" in url.lower() or (fallback_url and ".mpd" in fallback_url.lower())
+    has_hls = ".m3u8" in url.lower() and not has_mpd and not keys
+
     if has_mpd:
         try:
             return await _try_python_mpd_with_fallback(
@@ -587,8 +594,17 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
                 raise
             logger.warning(f"[MPD Primary] Python MPD failed ({py_err}), trying N_m3u8DL-RE fallback...")
 
+    if has_hls:
+        try:
+            return await _download_hls_python_fallback(url, clean_name, quality=quality)
+        except Exception as hls_err:
+            logger.warning(f"[HLS Primary] Python HLS failed ({hls_err}), trying fallback...")
+
     if _N_M3U8DL_BROKEN:
-        raise Exception("N_m3u8DL-RE segfaulted previously and Python MPD fallback could not handle this stream.")
+        ffm = shutil.which("ffmpeg") or ("ffmpeg.exe" if os.path.isfile("ffmpeg.exe") else None)
+        if ".m3u8" in url.lower() and not keys and ffm:
+            return await _download_hls_ffmpeg_fallback(ffm, url, clean_name)
+        raise Exception("N_m3u8DL-RE segfaulted previously and Python downloader could not handle this stream.")
 
     cmd_args = [
         n_bin,
@@ -716,17 +732,15 @@ async def download_drm_mpd(url: str, name: str, keys: list = None, quality: str 
                     )
             raise Exception(f"N_m3u8DL-RE failed (code {proc.returncode}: {err_detail}) & Python fallback failed: {fb_err}")
 
-    # Direct ffmpeg fallback for unencrypted HLS .m3u8
-    if ".m3u8" in url.lower() and not keys and ffm:
-        logger.warning(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), trying ffmpeg HLS fallback...")
-        out_hls = f"{clean_name}.mp4"
-        hls_cmd = [ffm, "-y", "-i", url, "-c", "copy", out_hls]
-        p_hls = await asyncio.create_subprocess_exec(
-            *hls_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-        )
-        await p_hls.communicate()
-        if os.path.isfile(out_hls) and os.path.getsize(out_hls) > 1000:
-            return out_hls
+    # Fast parallel Python HLS (.m3u8) fallback, then ffmpeg with proper Classplus headers
+    if ".m3u8" in url.lower() and not keys:
+        try:
+            return await _download_hls_python_fallback(url, clean_name, quality=quality)
+        except Exception as hls_err:
+            logger.warning(f"[Fallback] Python HLS failed ({hls_err}), trying ffmpeg HLS fallback...")
+        if ffm:
+            logger.warning(f"[Fallback] N_m3u8DL-RE failed (code {proc.returncode}), trying ffmpeg HLS fallback...")
+            return await _download_hls_ffmpeg_fallback(ffm, url, clean_name)
 
     raise Exception(f"N_m3u8DL-RE failed (code {proc.returncode}): {err_detail}")
 
@@ -748,10 +762,107 @@ def _parse_iso_duration(dur_str: str) -> float:
 
 
 def _append_query(seg_url: str, query_str: str) -> str:
-    if not query_str or "Signature=" in seg_url:
+    if not query_str or any(tok in seg_url for tok in ("Signature=", "hdnts=", "token=", "Expires=")):
         return seg_url
     sep = "&" if "?" in seg_url else "?"
     return f"{seg_url}{sep}{query_str}"
+
+
+def _build_stream_headers(url: str) -> dict:
+    """Builds CDN headers (including Classplus/Testbook Referer & Origin when required)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    u_low = (url or "").lower()
+    if any(x in u_low for x in ["classplus", "media-cdn", "testbook", "cpvod", "tencdn"]):
+        headers["Referer"] = "https://web.classplusapp.com/"
+        headers["Origin"] = "https://web.classplusapp.com"
+    return headers
+
+
+def _select_variant_by_quality(variants: list, quality: str):
+    """Selects (height, bandwidth, ...) entry matching requested resolution with best fallback."""
+    if not variants:
+        return None
+    digits = re.findall(r'\d+', str(quality or ""))
+    target_h = int(digits[0]) if digits and str(quality).lower() not in ("best", "un") else 9999
+    under = [v for v in variants if v[0] <= target_h]
+    if under:
+        return max(under, key=lambda x: (x[0], x[1]))
+    return min(variants, key=lambda x: (x[0], -x[1]))
+
+
+def _decrypt_aes128_cbc(data: bytes, key: bytes, iv: bytes) -> bytes:
+    """Decrypts AES-128-CBC HLS segment payload and strips valid PKCS#7 padding."""
+    if not data or not key or AES is None:
+        return data
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    dec = cipher.decrypt(data)
+    pad = dec[-1]
+    if 1 <= pad <= 16 and dec.endswith(bytes([pad]) * pad):
+        return dec[:-pad]
+    return dec
+
+
+async def _mux_tracks_with_verification(
+    ffm: str,
+    vid_path: str,
+    aud_path: str,
+    out_mp4: str,
+    expected_dur: float = 0.0,
+    label: str = "Stream",
+) -> str:
+    """Muxes video/audio tracks with ffmpeg copy and guards against truncated merges."""
+    mux_cmd = [ffm, "-y"]
+    if vid_path:
+        mux_cmd.extend(["-i", vid_path])
+    if aud_path:
+        mux_cmd.extend(["-i", aud_path])
+    mux_cmd.extend(["-c", "copy", "-movflags", "+faststart", out_mp4])
+
+    p_mux = await asyncio.create_subprocess_exec(
+        *mux_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    m_out, _ = await p_mux.communicate()
+    if p_mux.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 1000:
+        raise Exception(f"ffmpeg mux failed ({label}): {m_out.decode(errors='ignore')[-200:]}")
+    if expected_dur >= 10:
+        actual_dur = duration(out_mp4)
+        if actual_dur > 0 and actual_dur < expected_dur - max(5.0, expected_dur * 0.03):
+            try:
+                os.remove(out_mp4)
+            except Exception:
+                pass
+            raise Exception(
+                f"Incomplete {label} merge detected ({actual_dur:.0f}s vs expected {expected_dur:.0f}s)"
+            )
+    return out_mp4
+
+
+async def _download_hls_ffmpeg_fallback(ffm: str, url: str, clean_name: str) -> str:
+    """Final ffmpeg HLS fallback carrying Classplus headers and stream reconnect flags."""
+    out_hls = f"{clean_name}.mp4"
+    hls_cmd = [ffm, "-y"]
+    hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in _build_stream_headers(url).items())
+    if hdr_lines:
+        hls_cmd.extend(["-headers", hdr_lines])
+    hls_cmd.extend([
+        "-allowed_extensions", "ALL",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+        "-i", url,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        out_hls,
+    ])
+    p_hls = await asyncio.create_subprocess_exec(
+        *hls_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    h_out, _ = await p_hls.communicate()
+    if p_hls.returncode == 0 and os.path.isfile(out_hls) and os.path.getsize(out_hls) > 1000:
+        return out_hls
+    raise Exception(f"ffmpeg HLS fallback failed: {h_out.decode(errors='ignore')[-250:]}")
 
 
 def _build_mpd_track_urls(rep_elem, parent_base_urls: list, mpd_base: str, query_str: str, total_dur: float):
@@ -876,9 +987,14 @@ async def _download_track_to_file(
     fetch_error = []
     pending = []
 
-    async def worker(idx: int, seg_url: str):
+    async def worker(idx: int, entry):
         try:
-            results[idx] = await _fetch_bytes(session, seg_url, sem)
+            if isinstance(entry, tuple):
+                seg_url, key_b, iv_b = entry
+                raw_data = await _fetch_bytes(session, seg_url, sem)
+                results[idx] = _decrypt_aes128_cbc(raw_data, key_b, iv_b)
+            else:
+                results[idx] = await _fetch_bytes(session, entry, sem)
         except BaseException as exc:
             if not fetch_error:
                 fetch_error.append(exc)
@@ -1002,13 +1118,7 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
     query_str = parsed.query
     mpd_base = url.split("?", 1)[0].rsplit("/", 1)[0] + "/"
     seg_concurrency = 4 if "asmultiverse.site" in url.lower() else 48
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
-    if any(x in url.lower() for x in ["classplus", "media-cdn", "testbook"]):
-        headers["Referer"] = "https://web.classplusapp.com/"
-        headers["Origin"] = "https://web.classplusapp.com"
+    headers = _build_stream_headers(url)
 
     connector = aiohttp.TCPConnector(limit=96, limit_per_host=64, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=1800, sock_connect=20, sock_read=60)
@@ -1060,16 +1170,7 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
             raise Exception("No video/audio representations found in MPD")
 
         # Select video representation matching quality
-        sel_vid = None
-        if video_reps:
-            digits = re.findall(r'\d+', str(quality or ""))
-            target_h = int(digits[0]) if digits and str(quality).lower() not in ("best", "un") else 9999
-            under = [v for v in video_reps if v[0] <= target_h]
-            if under:
-                sel_vid = max(under, key=lambda x: (x[0], x[1]))
-            else:
-                sel_vid = min(video_reps, key=lambda x: (x[0], -x[1]))
-
+        sel_vid = _select_variant_by_quality(video_reps, quality)
         sel_aud = max(audio_reps, key=lambda x: x[1]) if audio_reps else None
 
         tmp_dir = f"tmp_mpd_{abs(hash(clean_name)) % 1000000}"
@@ -1092,30 +1193,209 @@ async def _download_mpd_python_fallback(url: str, clean_name: str, keys: list = 
             )
 
             out_mp4 = f"{clean_name}.mp4"
-            mux_cmd = [ffm, "-y"]
-            if vid_dec:
-                mux_cmd.extend(["-i", vid_dec])
-            if aud_dec:
-                mux_cmd.extend(["-i", aud_dec])
-            mux_cmd.extend(["-c", "copy", out_mp4])
-
-            p_mux = await asyncio.create_subprocess_exec(
-                *mux_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            return await _mux_tracks_with_verification(
+                ffm, vid_dec, aud_dec, out_mp4, expected_dur=total_dur, label="MPD"
             )
-            m_out, _ = await p_mux.communicate()
-            if p_mux.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 1000:
-                raise Exception(f"ffmpeg mux failed: {m_out.decode(errors='ignore')[-200:]}")
-            if total_dur >= 10:
-                actual_dur = duration(out_mp4)
-                if actual_dur > 0 and actual_dur < total_dur - max(5.0, total_dur * 0.03):
-                    try:
-                        os.remove(out_mp4)
-                    except Exception:
-                        pass
-                    raise Exception(
-                        f"Incomplete MPD merge detected ({actual_dur:.0f}s vs expected {total_dur:.0f}s)"
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _parse_hls_attrs(attr_text: str) -> dict:
+    """Parses HLS tag attributes like URI="...",METHOD=AES-128,RESOLUTION=1280x720."""
+    attrs = {}
+    for m in re.finditer(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)', attr_text or ""):
+        key = m.group(1).strip().upper()
+        val = m.group(3) if m.group(3) is not None else m.group(2).strip()
+        attrs[key] = val
+    return attrs
+
+
+async def _download_hls_playlist_track(
+    session: aiohttp.ClientSession,
+    playlist_url: str,
+    default_query: str,
+    tmp_dir: str,
+    prefix: str,
+    concurrency: int,
+) -> tuple[str, float]:
+    """Parses a media .m3u8 playlist, downloads segments concurrently, and returns (file_path, duration_sec)."""
+    if not playlist_url:
+        return "", 0.0
+
+    async with session.get(playlist_url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        resp.raise_for_status()
+        eff_url = str(resp.url)
+        m3u8_text = await resp.text()
+
+    q_str = urlparse(eff_url).query or default_query
+    media_seq = 0
+    init_url = ""
+    curr_key_url = ""
+    curr_iv = None
+    key_cache: dict = {}
+    key_sem = asyncio.Semaphore(8)
+
+    seg_entries = []
+    total_dur = 0.0
+    seg_dur_pending = 0.0
+    seq_counter = 0
+
+    for raw_ln in m3u8_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_seq = int(ln.split(":", 1)[1].strip())
+                seq_counter = media_seq
+            except Exception:
+                pass
+        elif ln.startswith("#EXT-X-BYTERANGE:"):
+            raise Exception("HLS BYTERANGE unsupported in fast Python HLS")
+        elif ln.startswith("#EXT-X-MAP:"):
+            attrs = _parse_hls_attrs(ln.split(":", 1)[1])
+            if attrs.get("BYTERANGE"):
+                raise Exception("HLS MAP BYTERANGE unsupported in fast Python HLS")
+            if attrs.get("URI"):
+                init_url = _append_query(urljoin(eff_url, attrs["URI"]), q_str)
+        elif ln.startswith("#EXT-X-KEY:"):
+            attrs = _parse_hls_attrs(ln.split(":", 1)[1])
+            method = attrs.get("METHOD", "NONE").upper()
+            if method == "NONE":
+                curr_key_url = ""
+                curr_iv = None
+            elif method == "AES-128" and attrs.get("URI"):
+                if AES is None:
+                    raise Exception("pycryptodome missing for AES-128 HLS decryption")
+                curr_key_url = _append_query(urljoin(eff_url, attrs["URI"]), q_str)
+                iv_str = attrs.get("IV", "").strip()
+                if iv_str.lower().startswith("0x"):
+                    curr_iv = int(iv_str[2:], 16).to_bytes(16, "big")
+                else:
+                    curr_iv = None
+            else:
+                raise Exception(f"Unsupported HLS key method: {method}")
+        elif ln.startswith("#EXTINF:"):
+            try:
+                dur_part = ln.split(":", 1)[1].split(",", 1)[0].strip()
+                seg_dur_pending = float(dur_part)
+            except Exception:
+                seg_dur_pending = 0.0
+        elif ln.startswith("#"):
+            continue
+        else:
+            seg_url = _append_query(urljoin(eff_url, ln), q_str)
+            total_dur += seg_dur_pending
+            seg_dur_pending = 0.0
+
+            if curr_key_url:
+                if curr_key_url not in key_cache:
+                    key_cache[curr_key_url] = await _fetch_bytes(session, curr_key_url, key_sem)
+                iv_bytes = curr_iv if curr_iv is not None else seq_counter.to_bytes(16, "big")
+                seg_entries.append((seg_url, key_cache[curr_key_url], iv_bytes))
+            else:
+                seg_entries.append(seg_url)
+            seq_counter += 1
+
+    if not seg_entries:
+        raise Exception("No HLS segments found in playlist")
+
+    first_u = seg_entries[0][0] if isinstance(seg_entries[0], tuple) else seg_entries[0]
+    first_path = urlparse(first_u).path.lower()
+    if init_url or first_path.endswith((".m4s", ".mp4", ".m4a")):
+        ext = "m4a" if prefix == "aud" else "mp4"
+    else:
+        ext = "ts"
+
+    raw_path = os.path.join(tmp_dir, f"{prefix}_hls.{ext}")
+    await _download_track_to_file(session, init_url, seg_entries, raw_path, concurrency=concurrency)
+    return raw_path, total_dur
+
+
+async def _download_hls_python_fallback(url: str, clean_name: str, quality: str = "720") -> str:
+    """Fast 48-thread pure-Python HLS (.m3u8) downloader with AES-128, EXT-X-MAP, and Classplus header support."""
+    ffm = shutil.which("ffmpeg") or ("ffmpeg.exe" if os.path.isfile("ffmpeg.exe") else None)
+    if not ffm:
+        raise Exception("ffmpeg not found for HLS muxing")
+
+    seg_concurrency = 4 if "asmultiverse.site" in url.lower() else 48
+    headers = _build_stream_headers(url)
+    connector = aiohttp.TCPConnector(limit=96, limit_per_host=64, ttl_dns_cache=300)
+    timeout = aiohttp.ClientTimeout(total=1800, sock_connect=20, sock_read=60)
+
+    async with aiohttp.ClientSession(headers=headers, connector=connector, timeout=timeout) as session:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            resp.raise_for_status()
+            eff_url = str(resp.url)
+            master_text = await resp.text()
+
+        default_q = urlparse(eff_url).query or urlparse(url).query
+        vid_playlist_url = eff_url
+        aud_playlist_url = ""
+
+        if "#EXT-X-STREAM-INF" in master_text:
+            audio_groups: dict = {}
+            variants = []
+            lines = master_text.splitlines()
+            pending_stream_attrs = None
+
+            for raw_ln in lines:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if ln.startswith("#EXT-X-MEDIA:"):
+                    attrs = _parse_hls_attrs(ln.split(":", 1)[1])
+                    if attrs.get("TYPE", "").upper() == "AUDIO" and attrs.get("URI"):
+                        gid = attrs.get("GROUP-ID", "")
+                        uri = _append_query(urljoin(eff_url, attrs["URI"]), default_q)
+                        is_def = attrs.get("DEFAULT", "").upper() == "YES"
+                        if gid not in audio_groups or is_def:
+                            audio_groups[gid] = uri
+                elif ln.startswith("#EXT-X-STREAM-INF:"):
+                    pending_stream_attrs = _parse_hls_attrs(ln.split(":", 1)[1])
+                elif not ln.startswith("#") and pending_stream_attrs is not None:
+                    res_str = pending_stream_attrs.get("RESOLUTION", "")
+                    h = 0
+                    if "x" in res_str.lower():
+                        try:
+                            h = int(res_str.lower().split("x", 1)[1])
+                        except Exception:
+                            h = 0
+                    bw = int(pending_stream_attrs.get("BANDWIDTH") or pending_stream_attrs.get("AVERAGE-BANDWIDTH") or 0)
+                    audio_grp = pending_stream_attrs.get("AUDIO", "")
+                    v_url = _append_query(urljoin(eff_url, ln), default_q)
+                    variants.append((h, bw, audio_grp, v_url))
+                    pending_stream_attrs = None
+
+            if not variants:
+                raise Exception("No stream variants parsed from master HLS playlist")
+            sel = _select_variant_by_quality(variants, quality)
+            vid_playlist_url = sel[3]
+            if sel[2] and sel[2] in audio_groups:
+                aud_playlist_url = audio_groups[sel[2]]
+
+        tmp_dir = f"tmp_hls_{abs(hash(clean_name)) % 1000000}"
+        os.makedirs(tmp_dir, exist_ok=True)
+        try:
+            tasks = [
+                _download_hls_playlist_track(
+                    session, vid_playlist_url, default_q, tmp_dir, "vid", seg_concurrency
+                )
+            ]
+            if aud_playlist_url:
+                tasks.append(
+                    _download_hls_playlist_track(
+                        session, aud_playlist_url, default_q, tmp_dir, "aud", seg_concurrency
                     )
-            return out_mp4
+                )
+            results = await asyncio.gather(*tasks)
+            vid_path, vid_dur = results[0]
+            aud_path = results[1][0] if len(results) > 1 else ""
+
+            out_mp4 = f"{clean_name}.mp4"
+            return await _mux_tracks_with_verification(
+                ffm, vid_path, aud_path, out_mp4, expected_dur=vid_dur, label="HLS"
+            )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

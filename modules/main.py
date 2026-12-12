@@ -1286,7 +1286,8 @@ async def process_single_video(
     # 3. Classplus / contentHashId handling
     elif not pw_manager.is_pw_url(resolved_url) and (is_classplus_url(resolved_url) or 'contenthashid' in resolved_url.lower() or 'contenthashidl' in resolved_url.lower() or extract_content_id(resolved_url)):
         await status_msg.edit("🔑 **Signing Classplus URL and resolving DRM keys...**")
-        sign_res = sign_classplus_url(resolved_url, token=token)
+        loop = asyncio.get_event_loop()
+        sign_res = await loop.run_in_executor(None, sign_classplus_url, resolved_url, token)
         if not sign_res["success"]:
             await status_msg.edit(f"❌ **Classplus API Signing Failed:**\n`{sign_res.get('error', 'Unknown error')}`")
             return
@@ -2222,7 +2223,7 @@ async def run_batch_items(
                         os.remove(ka)
                     except Exception:
                         pass
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.1)
             continue
 
         # 1. Drive
@@ -2251,23 +2252,18 @@ async def run_batch_items(
         # 3. Classplus
         elif not pw_manager.is_pw_url(url) and (is_classplus_url(url) or 'contenthashid' in url.lower() or 'contenthashidl' in url.lower() or extract_content_id(url)):
             media_type = "Classplus"
-            if working_token.lower() != "no":
-                sign_res = sign_classplus_url(url, token=working_token)
-                if sign_res["success"]:
-                    url = sign_res["url"]
-                    cp_keys.extend(sign_res.get("keys", []))
-                    media_type = sign_res.get("media_type", "Classplus Video")
-                else:
-                    await notify_failure(bot, m, dest_chat, count, clean_title, batch_name, url, sign_res.get('error', 'Signing failed'))
-                    fail_count += 1
-                    db.save_batch_progress(user_id, str(dest_chat), batch_hash, batch_name, count, len(items))
-                    count += 1
-                    continue
-            else:
-                sign_res = sign_classplus_url(url, token=None)
-                if sign_res["success"]:
-                    url = sign_res["url"]
-                    cp_keys.extend(sign_res.get("keys", []))
+            cp_tok = working_token if working_token.lower() != "no" else None
+            sign_res = await loop.run_in_executor(None, sign_classplus_url, url, cp_tok)
+            if sign_res["success"]:
+                url = sign_res["url"]
+                cp_keys.extend(sign_res.get("keys", []))
+                media_type = sign_res.get("media_type", "Classplus Video")
+            elif cp_tok:
+                await notify_failure(bot, m, dest_chat, count, clean_title, batch_name, url, sign_res.get('error', 'Signing failed'))
+                fail_count += 1
+                db.save_batch_progress(user_id, str(dest_chat), batch_hash, batch_name, count, len(items))
+                count += 1
+                continue
 
         # 4. PW
         elif pw_manager.is_pw_url(url):
